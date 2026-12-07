@@ -32,6 +32,7 @@ export const GENESIS = "0".repeat(64);
 export async function audit(
   tx: AuditQuery, tenantId: string, actor: string, action: string, entity: string, entityId: string | number | null, data: unknown = {},
 ): Promise<void> {
+  await tx.query("select pg_advisory_xact_lock(hashtext($1))", [`proofline:audit:${tenantId}`]);
   const last = (await tx.query<{ seq: string; hash: string }>(
     "select seq, hash from audit_log where tenant_id = $1 order by seq desc limit 1", [tenantId],
   )).rows[0];
@@ -44,7 +45,7 @@ export async function audit(
   };
   const prev = last?.hash ?? GENESIS;
   await tx.query(
-    "insert into audit_log (seq, tenant_id, ts, actor, action, entity, entity_id, data, prev_hash, hash) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+    "insert into audit_log (seq, tenant_id, ts, actor, action, entity, entity_id, data, prev_hash, hash) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict (tenant_id, seq) do nothing",
     [entry.seq, tenantId, entry.ts, actor, action, entity, entry.entity_id, JSON.stringify(entry.data), prev, hashEntry(prev, entry)],
   );
 }

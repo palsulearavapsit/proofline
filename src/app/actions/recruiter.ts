@@ -12,6 +12,7 @@ async function recruiter() {
   return { u, tid: u.tenant_id, actor: actorOf(u) };
 }
 const back = (path: string, msg: string): never => redirect(`${path}?msg=${encodeURIComponent(msg)}`);
+const validId = (id: number) => Number.isSafeInteger(id) && id > 0;
 
 async function ownDrive(tx: Tx, driveId: number, companyId: string | null) {
   return one<{ id: number; status: string }>(tx, "select id, status from drives where id=$1 and company_id=$2", [driveId, companyId]);
@@ -20,6 +21,7 @@ async function ownDrive(tx: Tx, driveId: number, companyId: string | null) {
 export async function proposeShortlist(form: FormData) {
   const { u, tid, actor } = await recruiter();
   const driveId = Number(form.get("drive"));
+  if (!validId(driveId)) back("/recruiter/drives", "!Choose a valid drive.");
   const ids = form.getAll("pick").map(String);
   const msg = await withTenant(tid, async (tx) => {
     const d = await ownDrive(tx, driveId, u.company_id);
@@ -37,6 +39,7 @@ export async function proposeShortlist(form: FormData) {
 export async function giveFeedback(form: FormData) {
   const { u, tid, actor } = await recruiter();
   const appId = Number(form.get("app"));
+  if (!validId(appId)) back("/recruiter/drives", "!Choose a valid application.");
   const note = String(form.get("note") ?? "").trim().slice(0, 500);
   if (note.length < 3) back("/recruiter/drives", "!Write a short note");
   await withTenant(tid, async (tx) => {

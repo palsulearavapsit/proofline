@@ -11,7 +11,34 @@ export interface Tx {
 
 type Database = PGlite | Pool;
 
-const g = globalThis as unknown as { __piqDb?: Promise<Database> };
+const g = globalThis as unknown as { __piqDbInitPromise?: Promise<Database> };
+
+async function ensureAppRole(tx: Tx): Promise<void> {
+  await tx.query(`do $$ begin
+    create role app_user nologin;
+  exception when duplicate_object or insufficient_privilege then
+    null;
+  end $$`);
+  await tx.query(`do $$ begin
+    if exists (select 1 from pg_roles where rolname = 'app_user') then
+      grant app_user to current_user;
+    end if;
+  exception when insufficient_privilege or undefined_object or invalid_grant_operation then
+    null;
+  end $$`);
+}
+
+async function migrate(tx: Tx): Promise<boolean> {
+  await tx.query("select pg_advisory_xact_lock(hashtext($1))", ["proofline:database:init"]);
+  await ensureAppRole(tx);
+  const { rows } = await tx.query<{ t: string | null }>("select to_regclass('public.tenants')::text as t");
+  await tx.query(SCHEMA);
+  await tx.query(rlsSql());
+  await tx.query("alter table users add column if not exists auth_user_id text");
+  await tx.query("create unique index if not exists users_auth_user_id_unique on users(auth_user_id) where auth_user_id is not null");
+  await ensureDefenseSchema(tx);
+  return !rows[0]?.t;
+}
 
 async function transact<T>(client: PoolClient, fn: (tx: Tx) => Promise<T>): Promise<T> {
   let releaseError: Error | undefined;
@@ -34,15 +61,8 @@ async function transact<T>(client: PoolClient, fn: (tx: Tx) => Promise<T>): Prom
 }
 
 async function initializePGlite(db: PGlite): Promise<void> {
-  const { rows } = await db.query<{ t: string | null }>("select to_regclass('public.tenants')::text as t");
-  if (!rows[0]?.t) {
-    await db.exec(SCHEMA);
-    await db.exec(rlsSql());
-    if (process.env.NODE_ENV !== "production") await seed(db);
-  }
-  await db.exec("alter table users add column if not exists auth_user_id text");
-  await db.exec("create unique index if not exists users_auth_user_id_unique on users(auth_user_id) where auth_user_id is not null");
-  await db.transaction(async (tx) => ensureDefenseSchema(tx as unknown as Tx));
+  const fresh = await db.transaction(async (tx) => migrate(tx as unknown as Tx));
+  if (fresh && process.env.NODE_ENV !== "production") await db.transaction((tx) => seed(tx as unknown as Tx));
 }
 
 async function ensureDefenseSchema(tx: Tx): Promise<void> {
@@ -57,35 +77,38 @@ async function ensureDefenseSchema(tx: Tx): Promise<void> {
   await tx.query("alter table repo_defense_runs force row level security");
   await tx.query("drop policy if exists tenant_isolation on repo_defense_runs");
   await tx.query(`create policy tenant_isolation on repo_defense_runs
-    using (tenant_id = current_setting('app.tenant_id', true))
-    with check (tenant_id = current_setting('app.tenant_id', true))`);
-  await tx.query("grant select, insert, update, delete on repo_defense_runs to app_user");
+    using (current_setting('app.system', true) = 'true' or tenant_id = current_setting('app.tenant_id', true))
+    with check (current_setting('app.system', true) = 'true' or tenant_id = current_setting('app.tenant_id', true))`);
+  await tx.query(`do $$ begin
+    if exists (select 1 from pg_roles where rolname = 'app_user') then
+      grant select, insert, update, delete on repo_defense_runs to app_user;
+    end if;
+  exception when insufficient_privilege or undefined_object then
+    null;
+  end $$`);
   await tx.query("alter table drives add column if not exists student_capacity int");
   await tx.query("alter table drives add column if not exists round_structure jsonb not null default '[]'::jsonb");
 }
 
 async function initializePostgres(pool: Pool): Promise<void> {
   const client = await pool.connect();
-  await transact(client, async (tx) => {
-    await tx.query("select pg_advisory_xact_lock(hashtext($1))", ["proofline:database:init"]);
-    const { rows } = await tx.query<{ t: string | null }>("select to_regclass('public.tenants')::text as t");
-    if (!rows[0]?.t) {
-      await tx.query(SCHEMA);
-      await tx.query(rlsSql());
-      if (process.env.NODE_ENV !== "production") await seed(tx);
-    }
-    await tx.query("alter table users add column if not exists auth_user_id text");
-    await tx.query("create unique index if not exists users_auth_user_id_unique on users(auth_user_id) where auth_user_id is not null");
-    await ensureDefenseSchema(tx);
-  });
+  const fresh = await transact(client, migrate);
+  if (fresh && process.env.NODE_ENV !== "production") {
+    const seedClient = await pool.connect();
+    await transact(seedClient, seed);
+  }
 }
 
 async function init(): Promise<Database> {
   if (process.env.DATABASE_URL) {
+    const connectionUrl = new URL(process.env.DATABASE_URL);
+    const localHosts = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
     const pool = new Pool({
       connectionString: process.env.DATABASE_URL,
-      max: 1,
+      max: 5,
+      idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
+      ...(localHosts.has(connectionUrl.hostname) ? {} : { ssl: { rejectUnauthorized: false } }),
     });
     try {
       await initializePostgres(pool);
@@ -106,15 +129,35 @@ async function init(): Promise<Database> {
 }
 
 export function getDb(): Promise<Database> {
-  if (!g.__piqDb) g.__piqDb = init().catch((e) => { g.__piqDb = undefined; throw e; });
-  return g.__piqDb;
+  if (!g.__piqDbInitPromise) {
+    const cachedPromise = init().catch((error) => {
+      g.__piqDbInitPromise = undefined;
+      throw error;
+    });
+    g.__piqDbInitPromise = cachedPromise;
+  }
+  return g.__piqDbInitPromise;
 }
 
 async function inTransaction<T>(db: Database, fn: (tx: Tx) => Promise<T>, tenantId?: string): Promise<T> {
   const configureTenant = async (tx: Tx) => {
+    await tx.query(`do $$ begin
+      set local role app_user;
+    exception when insufficient_privilege or undefined_object then
+      null;
+    end $$`);
+    await tx.query(
+      "select set_config('app.tenant_id', $1, true), set_config('app.system', $2, true)",
+      [tenantId ?? "", tenantId ? "false" : "true"],
+    );
     if (tenantId) {
-      await tx.query("set local role app_user");
-      await tx.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+      const { rows } = await tx.query<{ role: string; bypass_rls: boolean }>(
+        `select current_user as role,
+          coalesce((select rolbypassrls from pg_roles where rolname = current_user), false) as bypass_rls`,
+      );
+      if (rows[0]?.bypass_rls && rows[0].role !== "app_user") {
+        throw new Error("The database connection bypasses row-level security and could not assume app_user; grant app_user membership to the connection role.");
+      }
     }
     return fn(tx);
   };
@@ -153,6 +196,7 @@ export async function ensureDemoSeeded(): Promise<void> {
       students: boolean;
       company: boolean;
       recruiter_access: boolean;
+      demo_baseline: boolean;
     }>(
       tx,
       `select
@@ -164,12 +208,25 @@ export async function ensureDemoSeeded(): Promise<void> {
         exists(select 1 from tenants where id = 'nit' and university_id = 'wstu') as tenant,
         (select count(*) = 2 from students where id = any($2::text[]) and tenant_id = 'nit') as students,
         exists(select 1 from companies where id = 'nit-c01' and tenant_id = 'nit') as company,
-        exists(select 1 from recruiter_access where tenant_id = 'nit' and user_id = 'nit-recruiter' and status = 'approved') as recruiter_access`,
+        exists(select 1 from recruiter_access where tenant_id = 'nit' and user_id = 'nit-recruiter' and status = 'approved') as recruiter_access,
+        exists(select 1 from evidence where id = 970001 and tenant_id = 'nit')
+          and exists(select 1 from drives where id = 973000 and tenant_id = 'nit')
+            and exists(select 1 from mock_attempts where id = 972000 and tenant_id = 'nit')
+            and exists(select 1 from mail_outbox where id = 974001 and tenant_id = 'nit')
+            and exists(select 1 from agent_actions where id = 976000 and tenant_id = 'nit')
+            and (select count(*) from questions where tenant_id = 'nit' and kind = 'aptitude' and id between 970100 and 970249) >= 30
+            and exists(select 1 from student_skills where tenant_id = 'nit' and student_id = 'nit-s001')
+            and exists(select 1 from interview_questions where tenant_id = 'nit' and role = 'backend' and status = 'approved')
+            and exists(select 1 from learning_paths where id = 972001 and tenant_id = 'nit')
+            and exists(select 1 from drive_events where id = 973002 and tenant_id = 'nit')
+            and exists(select 1 from applications where id = 973004 and tenant_id = 'nit')
+            and exists(select 1 from mail_templates where id = 974000 and tenant_id = 'nit')
+            and exists(select 1 from interventions where id = 974002 and tenant_id = 'nit') as demo_baseline`,
       [DEMO_PERSONA_IDS, ["nit-s001", "nit-s900"]],
     );
     if (
       !state || Number(state.persona_count) !== DEMO_PERSONA_IDS.length || !state.university || !state.tenant ||
-      !state.students || !state.company || !state.recruiter_access
+      !state.students || !state.company || !state.recruiter_access || !state.demo_baseline
     ) await seedDemoPersonas(tx);
   });
 }

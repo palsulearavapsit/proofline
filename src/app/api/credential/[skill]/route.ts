@@ -29,7 +29,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ skill: 
   });
   // Evidence-gated: no credential for a skill that is not currently verified.
   if (!row) return NextResponse.json({ error: "This skill is not verified, so no credential can be issued." }, { status: 403 });
-  const key = await withSystem((tx) => one<{ sign_private_key: string; name: string }>(tx, "select sign_private_key, name from tenants where id=$1", [tid]));
+  const key = await withSystem((tx) => one<{ sign_private_key: string; name: string }>(tx, "select get_tenant_signing_private_key($1) as sign_private_key, name from tenants where id=$1", [tid]));
   const s = SKILL_BY_ID[skill];
   const vc = signCredential({
     "@context": ["https://www.w3.org/ns/credentials/v2", "https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json"],

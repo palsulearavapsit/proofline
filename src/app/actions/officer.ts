@@ -1,6 +1,6 @@
 "use server";
 import { revalidatePath } from "next/cache";
-import { redirect } from "next/navigation";
+import { redirect, unstable_rethrow } from "next/navigation";
 import { audit } from "@/lib/audit";
 import { actorOf, requireRole } from "@/lib/auth";
 import { one, rows, withTenant, type Tx } from "@/lib/db";
@@ -29,6 +29,9 @@ async function tpo() {
 }
 const back = (path: string, msg: string): never => redirect(`${path}?msg=${encodeURIComponent(msg)}`);
 const num = (v: FormDataEntryValue | null) => Number(v ?? NaN);
+const validId = (id: number) => Number.isSafeInteger(id) && id > 0;
+const safeBackPath = (value: string | null, fallback: string) =>
+  value && /^\/(?!\/)/.test(value) && !/[\\\r\n]/.test(value) ? value : fallback;
 
 async function logAgent(tx: Tx, tid: string, agent: string, kind: string, summary: string, opts: { payload?: unknown; explanation?: string[]; candidacy?: boolean; status?: string } = {}) {
   const r = await one<{ id: number }>(tx,
@@ -94,6 +97,7 @@ export async function runPredictiveAgent() {
 export async function reviewRisk(form: FormData) {
   const { tid, actor } = await tpo();
   const id = num(form.get("flag"));
+  if (!validId(id)) back("/officer/students", "!Choose a valid risk flag.");
   const decision = String(form.get("decision"));
   const mentor = String(form.get("mentor") ?? "").trim().slice(0, 80);
   await withTenant(tid, async (tx) => {
@@ -106,6 +110,7 @@ export async function reviewRisk(form: FormData) {
 export async function decideAction(form: FormData) {
   const { tid, actor, u } = await officer();
   const id = num(form.get("action"));
+  if (!validId(id)) back("/officer/agents", "!Choose a valid proposal.");
   const approve = form.get("decision") === "approve";
   const note = String(form.get("note") ?? "").slice(0, 300);
   const msg = await withTenant(tid, async (tx) => {
@@ -153,7 +158,7 @@ export async function decideAction(form: FormData) {
     await audit(tx, tid, actor, approve ? "agent_action.approved" : "agent_action.rejected", "agent_action", id, { kind: a.kind, note });
     return approve ? "Approved and applied." : "Rejected. Nothing was changed.";
   });
-  back(String(form.get("back") ?? "/officer/agents"), msg);
+  back(safeBackPath(form.get("back")?.toString() ?? null, "/officer/agents"), msg);
 }
 
 async function attestSkill(
@@ -185,7 +190,7 @@ export async function reviewSubmittedEvidence(form: FormData) {
   const id = num(form.get("evidence"));
   const decision = String(form.get("decision")) as EvidenceReviewDecision;
   const note = String(form.get("note") ?? "").trim().slice(0, 1000);
-  if (!Number.isInteger(id) || id < 1 || !["attest", "request_revision"].includes(decision)) back("/officer", "!Choose a valid evidence review action");
+  if (!validId(id) || !["attest", "request_revision"].includes(decision)) back("/officer", "!Choose a valid evidence review action");
   if (decision === "request_revision" && note.length < 5) back("/officer", "!Add a short explanation when requesting a revision");
   const message = await withTenant(tid, async (tx) => {
     const submission = await one<{
@@ -253,7 +258,7 @@ export async function publishRules(form: FormData) {
   const name = String(form.get("name") ?? "").trim().slice(0, 80);
   const note = String(form.get("note") ?? "").trim().slice(0, 300);
   let rules: Rule[];
-  try { rules = parseRules(JSON.parse(String(form.get("rules") ?? ""))); } catch (e) { back("/officer/rules", `!${e instanceof Error ? e.message : "Invalid rules"}`); }
+  try { rules = parseRules(JSON.parse(String(form.get("rules") ?? ""))); } catch (e) { unstable_rethrow(e); back("/officer/rules", `!${e instanceof Error ? e.message : "Invalid rules"}`); }
   if (!name) back("/officer/rules", "!Name the rule set");
   if (!note) back("/officer/rules", "!Add a change note so the new version can be justified on appeal");
   const v = await withTenant(tid, async (tx) => {
@@ -269,9 +274,10 @@ export async function publishRules(form: FormData) {
 export async function runEligibility(form: FormData) {
   const { tid } = await officer();
   const driveId = num(form.get("drive"));
+  if (!validId(driveId)) back("/officer/drives", "!Choose a valid drive.");
   const res = await withTenant(tid, async (tx) => {
     const d = await one<{ ctc: string; batch: number; rule_set_id: number; rules: Rule[]; version: number; title: string }>(tx, "select d.ctc, d.batch, d.title, d.rule_set_id, r.rules, r.version from drives d join rule_sets r on r.id=d.rule_set_id where d.id=$1", [driveId]);
-    if (!d) throw new Error("Drive not found");
+    if (!d) return null;
     const ss = await rows<{ id: string }>(tx, "select id from students where batch=$1", [d.batch]);
     let ok = 0;
     for (const s of ss) {
@@ -289,12 +295,14 @@ export async function runEligibility(form: FormData) {
     });
     return `${ok}/${ss.length}`;
   });
+  if (!res) back("/officer/drives", "!Drive not found in this tenant.");
   back(`/officer/drives/${driveId}`, `Eligibility agent finished: ${res} eligible. Review and publish the list.`);
 }
 
 export async function publishEligibility(form: FormData) {
   const { tid, actor } = await tpo();
   const driveId = num(form.get("drive"));
+  if (!validId(driveId)) back("/officer/drives", "!Choose a valid drive.");
   await withTenant(tid, async (tx) => {
     await tx.query("update eligibility_decisions set status='approved', reviewed_by=$2 where drive_id=$1 and status='pending_review'", [driveId, actor]);
     await tx.query("update agent_actions set status='approved', reviewed_by=$2, reviewed_at=now() where kind='eligibility.evaluate' and status='proposed' and payload->>'driveId'=$1", [String(driveId), actor]);
@@ -306,9 +314,10 @@ export async function publishEligibility(form: FormData) {
 export async function overrideDecision(form: FormData) {
   const { tid, actor } = await tpo();
   const id = num(form.get("decision"));
+  if (!validId(id)) back("/officer/drives", "!Choose a valid eligibility decision.");
   const eligible = form.get("eligible") === "true";
   const reason = String(form.get("reason") ?? "").trim().slice(0, 300);
-  const back2 = String(form.get("back") ?? "/officer/drives");
+  const back2 = safeBackPath(form.get("back")?.toString() ?? null, "/officer/drives");
   if (reason.length < 5) back(back2, "!Overrides need a written reason");
   await withTenant(tid, async (tx) => {
     await tx.query("update eligibility_decisions set eligible=$2, status='overridden', override_reason=$3, reviewed_by=$4 where id=$1", [id, eligible, reason, actor]);
@@ -320,6 +329,7 @@ export async function overrideDecision(form: FormData) {
 export async function resolveAppeal(form: FormData) {
   const { tid, actor } = await tpo();
   const id = num(form.get("appeal"));
+  if (!validId(id)) back("/officer/rules", "!Choose a valid appeal.");
   const grant = form.get("decision") === "grant";
   const resolution = String(form.get("resolution") ?? "").trim().slice(0, 300) || (grant ? "Appeal granted" : "Appeal reviewed; decision stands");
   await withTenant(tid, async (tx) => {
@@ -351,10 +361,14 @@ export async function createDrive(form: FormData) {
   const time = String(form.get("time") || "10:00");
   const venue = String(form.get("venue") || "Main Auditorium").slice(0, 80);
   const hours = Math.min(10, Math.max(1, num(form.get("hours")) || 4));
-  if (!title || !ROLE_BY_ID[role] || !(ctc > 0 && ctc < 200) || isNaN(Date.parse(`${date}T${time}:00+05:30`))) back("/officer/drives", "!Fill in company, title, role, CTC and a valid date");
+  if (!title || !ROLE_BY_ID[role] || !(ctc > 0 && ctc < 200) || !validId(ruleSet) || isNaN(Date.parse(`${date}T${time}:00+05:30`))) back("/officer/drives", "!Fill in company, title, role, rule set, CTC and a valid date");
   const start = new Date(`${date}T${time}:00+05:30`);
   const slot = { starts_at: start.toISOString(), ends_at: new Date(start.getTime() + hours * 3_600_000).toISOString(), venue };
   const msg = await withTenant(tid, async (tx) => {
+    const companyExists = await one(tx, "select 1 from companies where id=$1", [company]);
+    if (!companyExists) return "!Choose a company in your tenant.";
+    const ruleExists = await one(tx, "select 1 from rule_sets where id=$1", [ruleSet]);
+    if (!ruleExists) return "!Choose a rule set in your tenant.";
     const clash = await clashesWith(tx, [slot]);
     if (clash) return `!Clash: that time overlaps "${clash}". Every drive draws on the same batch, so pick another slot.`;
     const d = await one<{ id: number }>(tx, "insert into drives (tenant_id, company_id, title, role, ctc, status, rule_set_id, jd_skills, batch) values ($1,$2,$3,$4,$5,'scheduled',$6,$7,2027) returning id",
@@ -369,6 +383,7 @@ export async function createDrive(form: FormData) {
 export async function approveShortlist(form: FormData) {
   const { tid, actor } = await tpo();
   const driveId = num(form.get("drive"));
+  if (!validId(driveId)) back("/officer/drives", "!Choose a valid drive.");
   const remove = form.getAll("remove").map(String);
   await withTenant(tid, async (tx) => {
     if (remove.length) await tx.query("update applications set stage='applied' where drive_id=$1 and student_id = any($2) and stage='proposed_shortlist'", [driveId, remove]);
@@ -384,6 +399,7 @@ export async function setStage(form: FormData) {
   const appId = num(form.get("app"));
   const stage = String(form.get("stage"));
   const driveId = num(form.get("drive"));
+  if (!validId(appId) || !validId(driveId)) back("/officer/drives", "!Choose a valid application and drive.");
   if (!["offered", "rejected", "accepted"].includes(stage)) back(`/officer/drives/${driveId}`, "!Unknown stage");
   await withTenant(tid, async (tx) => {
     await tx.query("update applications set stage=$2, offer_ctc = case when $2 in ('offered','accepted') then (select ctc from drives where id=$3) else null end, updated_at=now() where id=$1", [appId, stage, driveId]);
@@ -420,6 +436,7 @@ export async function sendBulk() {
 export async function recordReply(form: FormData) {
   const { tid, actor } = await tpo();
   const id = num(form.get("mail"));
+  if (!validId(id)) back("/officer/mail", "!Choose a valid outreach message.");
   const reply = String(form.get("reply") ?? "").trim().slice(0, 3000);
   if (reply.length < 5) back("/officer/mail", "!Paste the company's reply");
   await withTenant(tid, async (tx) => {
@@ -435,6 +452,7 @@ export async function runAllocationAgent(form: FormData) {
   const rawReply = String(form.get("reply") ?? "").trim().slice(0, 3000);
   const selectedCompany = String(form.get("company") ?? "");
   if (rawReply && !selectedCompany) back("/officer/mail", "!Choose the company that sent this reply.");
+  if (!rawReply && !validId(mailId)) back("/officer/mail", "!Choose a valid recruiter reply.");
   const source = await withTenant(tid, async (tx) => {
     if (rawReply) {
       const company = await one<{ id: string; name: string; past_ctc: string | null }>(tx, "select id, name, past_ctc from companies where id=$1", [selectedCompany]);
@@ -495,6 +513,7 @@ async function parseReplyForOfficer(reply: string, companyName: string): Promise
   try {
     return await parseRecruiterReply(reply, companyName);
   } catch (error) {
+    unstable_rethrow(error);
     return back("/officer/mail", `!Could not parse recruiter reply: ${error instanceof Error ? error.message : "include a supported role and student capacity"}`);
   }
 }
@@ -517,6 +536,7 @@ export async function addQuestion(form: FormData) {
 export async function toggleQuestion(form: FormData) {
   const { tid, actor } = await officer();
   const id = num(form.get("q"));
+  if (!validId(id)) back("/officer/mock", "!Choose a valid question.");
   await withTenant(tid, async (tx) => {
     await tx.query("update questions set active = not active where id=$1", [id]);
     await audit(tx, tid, actor, "question.toggled", "question", id);
@@ -527,6 +547,7 @@ export async function toggleQuestion(form: FormData) {
 export async function reviewInterviewQ(form: FormData) {
   const { tid, actor } = await officer();
   const id = num(form.get("q"));
+  if (!validId(id)) back("/officer/mock", "!Choose a valid interview question.");
   const ok = form.get("decision") === "approve";
   await withTenant(tid, async (tx) => {
     await tx.query("update interview_questions set status=$2 where id=$1", [id, ok ? "approved" : "rejected"]);
@@ -545,6 +566,7 @@ export async function generateInterviewQs(form: FormData) {
     const llm = await draftInterviewQuestions(role.name, role.interviewTopics);
     if (llm?.length) { drafts = llm.map((q) => ({ ...q, source: "llm-agent" })); note = "LLM agent"; }
   } catch (e) {
+    unstable_rethrow(e);
     note = `Template agent (LLM unavailable: ${e instanceof Error ? e.message : "error"})`;
   }
   const n = await withTenant(tid, async (tx) => {
@@ -564,6 +586,7 @@ export async function generateInterviewQs(form: FormData) {
 export async function decideRecruiter(form: FormData) {
   const { tid, actor } = await tpo();
   const id = num(form.get("access"));
+  if (!validId(id)) back("/officer/audit", "!Choose a valid recruiter access request.");
   const status = form.get("decision") === "approve" ? "approved" : "revoked";
   await withTenant(tid, async (tx) => {
     await tx.query("update recruiter_access set status=$2, approved_by=$3 where id=$1", [id, status, actor]);
@@ -575,6 +598,7 @@ export async function decideRecruiter(form: FormData) {
 export async function closeDataRequest(form: FormData) {
   const { tid, actor } = await tpo();
   const id = num(form.get("req"));
+  if (!validId(id)) back("/officer/audit", "!Choose a valid data request.");
   await withTenant(tid, async (tx) => {
     const r = await one<{ kind: string; student_id: string }>(tx, "update data_requests set status='completed' where id=$1 returning kind, student_id", [id]);
     if (r?.kind === "erasure") {

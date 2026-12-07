@@ -1,6 +1,6 @@
 "use server";
 
-import { redirect } from "next/navigation";
+import { redirect, unstable_rethrow } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { actorOf, requireRole } from "@/lib/auth";
 import { withTenant } from "@/lib/db";
@@ -21,10 +21,11 @@ export async function ingestLiveJD(form: FormData) {
       persistLiveJD(tx, user.tenant_id!, actorOf(user), companyId, title, text),
     );
   } catch (error) {
+    unstable_rethrow(error);
     if (error instanceof Error && error.message === "Company not found in this tenant.") {
       redirect(`${back}?msg=${encodeURIComponent("!Selected company is not available in this tenant.")}`);
     }
-    throw error;
+    redirect(`${back}?msg=${encodeURIComponent("!We could not process that job description. Check the details and try again.")}`);
   }
   revalidatePath("/officer");
   revalidatePath("/officer/market");

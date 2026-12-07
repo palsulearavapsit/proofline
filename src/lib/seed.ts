@@ -18,6 +18,19 @@ interface SeedDatabase {
 
 const DAY = 86_400_000;
 
+async function insertManyOnConflictDoNothing(db: SeedDatabase, table: string, records: Row[]): Promise<void> {
+  if (!records.length) return;
+  const columns = Object.keys(records[0]);
+  const params: unknown[] = [];
+  const values = records.map((record) =>
+    `(${columns.map((column) => {
+      params.push(record[column] ?? null);
+      return `$${params.length}`;
+    }).join(",")})`,
+  );
+  await db.query(`insert into ${table} (${columns.join(",")}) values ${values.join(",")} on conflict do nothing`, params);
+}
+
 export async function seedDemoPersonas(db: SeedDatabase): Promise<void> {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   await db.query("insert into universities (id, name) values ($1, $2) on conflict (id) do nothing", [
@@ -93,6 +106,187 @@ export async function seedDemoPersonas(db: SeedDatabase): Promise<void> {
      values ('nit', 'nit-recruiter', 'approved', 'nit-officer')
      on conflict (tenant_id, user_id) do update set status='approved', approved_by='nit-officer'`,
   );
+  await seedDemoBaseline(db);
+}
+
+async function seedDemoBaseline(db: SeedDatabase): Promise<void> {
+  const tenantId = "nit";
+  const baseId = 970_000;
+  const ruleSet = [
+    { kind: "batch", value: 2027 },
+    { kind: "min_cgpa", value: 6 },
+    { kind: "max_backlogs", value: 0 },
+    { kind: "branches", value: ["CSE", "IT", "ENTC"] },
+  ];
+  await db.query(
+    `insert into rule_sets (tenant_id, name, version, rules, created_by, note)
+     values ($1, 'Demo standard drive', 1, $2, 'seed', 'Stable demo baseline')
+     on conflict (tenant_id, name, version) do nothing`,
+    [tenantId, JSON.stringify(ruleSet)],
+  );
+  const rule = (await db.query<{ id: number }>(
+    "select id from rule_sets where tenant_id=$1 and name='Demo standard drive' and version=1",
+    [tenantId],
+  )).rows[0];
+  if (!rule) throw new Error("Could not provision the demo rule set.");
+
+  const evidence = [
+    { id: baseId + 1, student: "nit-s001", type: "repo", source: "GitHub (demo seed)", title: "campus-connect", skill: "javascript", strength: 0.8, details: { language: "JavaScript", commits: 24, activeDays: 12, authoredPct: 96 } },
+    { id: baseId + 2, student: "nit-s001", type: "assessment", source: "Mock drive", title: "SQL fundamentals assessment", skill: "sql", strength: 0.8, details: { scorePct: 82 } },
+    { id: baseId + 3, student: "nit-s900", type: "certificate", source: "Uploaded certificate", title: "Frontend foundations", skill: "javascript", strength: 0.6, details: { issuer: "MOOC platform" } },
+  ] as const;
+  await insertManyOnConflictDoNothing(db, "evidence", evidence.map((item) => ({
+    id: item.id, tenant_id: tenantId, student_id: item.student, type: item.type, source: item.source, title: item.title,
+    details: JSON.stringify(item.details), skills: JSON.stringify([{ skill: item.skill, strength: item.strength }]),
+    observed_at: new Date(Date.now() - 14 * DAY).toISOString(),
+  })));
+  await insertManyOnConflictDoNothing(db, "student_skills", evidence.map((item) => ({
+    tenant_id: tenantId, student_id: item.student, skill: item.skill, state: "evidence_linked", confidence: 55,
+    evidence_ids: JSON.stringify([item.id]), reasons: JSON.stringify(["Demo evidence is linked and ready for review."]),
+  })));
+
+  const aptitudeBank = generateAptitudeBank("proofline-demo-baseline");
+  const aptitudeRows = aptitudeBank.map((question, index) => ({
+    id: baseId + 100 + index,
+    topic: question.topic,
+    question,
+  }));
+  const codingRows = CODING_BANK.map((problem, index) => ({
+    id: baseId + 250 + index, tenant_id: tenantId, kind: "coding", topic: problem.topic,
+    prompt: JSON.stringify({ title: problem.title, prompt: problem.prompt, starter: problem.starter, difficulty: problem.difficulty }),
+    tests: JSON.stringify(problem.tests), skill: "dsa",
+  }));
+  await insertManyOnConflictDoNothing(db, "questions", [
+    ...aptitudeRows.map((row) => ({
+      id: row.id, tenant_id: tenantId, kind: "aptitude", topic: row.question.topic,
+      prompt: row.question.prompt, options: JSON.stringify(row.question.options), answer: row.question.answer, skill: "aptitude",
+    })),
+    ...codingRows,
+  ]);
+
+  const interviewRows = INTERVIEW_TEMPLATES.flatMap((question, index) => {
+    const roles = ROLES.filter((role) => role.interviewTopics.includes(question.topic));
+    return roles.map((role, roleIndex) => ({
+      id: baseId + 1_000 + index * 20 + roleIndex,
+      role: role.id,
+      question,
+    }));
+  });
+  await insertManyOnConflictDoNothing(db, "interview_questions", interviewRows.map((row) => ({
+    id: row.id, tenant_id: tenantId, role: row.role, topic: row.question.topic, prompt: row.question.prompt,
+    rubric: JSON.stringify(row.question.rubric), status: "approved", source: "demo-template",
+  })));
+
+  const selectedAptitude = pickAptitudeSet(aptitudeRows, "nit-s001-demo");
+  if (selectedAptitude.length < 30) throw new Error("The demo aptitude bank must contain at least 30 questions.");
+  const aptitude = selectedAptitude.map((question, index) => ({ topic: question.topic, correct: index < 21 }));
+  const coding = [{ title: "Sum of evens", topic: "Arrays", passed: 4, total: 5 }];
+  const interview = interviewRows.filter((row) => row.role === "backend").slice(0, 5).map(({ question }) => ({
+    topic: question.topic,
+    score: 3,
+    missed: [],
+  }));
+  const report = buildReport({ aptitude, coding, interview });
+  const attemptId = baseId + 2_000;
+  await db.query(
+    `insert into mock_attempts (id, tenant_id, student_id, role, stage, aptitude, coding, interview, report, created_at, completed_at)
+     values ($1,$2,'nit-s001','backend','done',$3,$4,$5,$6,now() - interval '3 days',now() - interval '3 days')
+     on conflict do nothing`,
+    [
+      attemptId, tenantId, JSON.stringify({ ids: selectedAptitude.map((question) => question.id), graded: aptitude, correct: 21 }), JSON.stringify(coding), JSON.stringify({ ids: interviewRows.filter((row) => row.role === "backend").slice(0, 5).map((row) => row.id), answers: interview }),
+      JSON.stringify(report),
+    ],
+  );
+  const path = buildPath("Backend Engineer", report.weak, [{ skill: "sql" }, { skill: "system_design" }]);
+  await db.query(
+    `insert into learning_paths (id, tenant_id, student_id, role, items, basis)
+     values ($1,$2,'nit-s001','backend',$3,$4) on conflict do nothing`,
+    [baseId + 2_001, tenantId, JSON.stringify(path), JSON.stringify({ report: report.summary, attempt: attemptId })],
+  );
+
+  const driveId = baseId + 3_000;
+  await db.query(
+    `insert into drives (id, tenant_id, company_id, title, role, ctc, status, rule_set_id, jd_skills, batch, student_capacity, round_structure)
+     values ($1,$2,'nit-c01','Demo Backend Engineer','backend',12,'scheduled',$3,'["javascript","sql"]',2027,40,'["Assessment","Interview"]')
+     on conflict do nothing`,
+    [driveId, tenantId, rule.id],
+  );
+  await db.query(
+    `insert into job_descriptions (id, tenant_id, company_id, title, text, skills)
+     values ($1,$2,'nit-c01','Demo Backend Engineer','Nimbus Cloudworks is hiring a backend engineer with JavaScript and SQL skills.','["javascript","sql"]')
+     on conflict do nothing`,
+    [baseId + 3_001, tenantId],
+  );
+  await db.query(
+    `insert into drive_events (id, tenant_id, drive_id, kind, starts_at, ends_at, venue)
+     values ($1,$2,$3,'Assessment + interviews',now() + interval '14 days',now() + interval '14 days 4 hours','Main Auditorium')
+     on conflict do nothing`,
+    [baseId + 3_002, tenantId, driveId],
+  );
+  await db.query(
+    `insert into eligibility_decisions (id, tenant_id, drive_id, student_id, rule_set_id, rule_version, eligible, inputs, results, status, reviewed_by)
+     values ($1,$2,$3,'nit-s001',$4,1,true,'{"cgpa":7.8,"batch":2027}','[]','approved','nit-officer')
+     on conflict do nothing`,
+    [baseId + 3_003, tenantId, driveId, rule.id],
+  );
+  await db.query(
+    `insert into applications (id, tenant_id, drive_id, student_id, stage)
+     values ($1,$2,$3,'nit-s001','applied') on conflict do nothing`,
+    [baseId + 3_004, tenantId, driveId],
+  );
+
+  await db.query(
+    `insert into mail_templates (id, tenant_id, subject, body)
+     values ($1,$2,'Campus placement invitation – Batch 2027','Dear {{company}}, we invite you to our campus drive.')
+     on conflict do nothing`,
+    [baseId + 4_000, tenantId],
+  );
+  await db.query(
+    `insert into mail_outbox (id, tenant_id, company_id, subject, body, status, reply, replied_at)
+     values ($1,$2,'nit-c01','Campus placement invitation – Batch 2027','Demo invitation','replied',
+       'We would like to hire backend engineers. 12 seats. A weekday in two weeks works for us.',now())
+     on conflict do nothing`,
+    [baseId + 4_001, tenantId],
+  );
+  await db.query(
+    `insert into interventions (id, tenant_id, skill, title, held_on, cohort, before_pct, after_pct)
+     values ($1,$2,'sql','SQL readiness workshop',current_date - 14,'CSE 2027',61,42)
+     on conflict do nothing`,
+    [baseId + 4_002, tenantId],
+  );
+  await db.query(
+    `insert into agent_actions (id, tenant_id, agent, kind, summary, payload, explanation, affects_candidacy, status)
+     values
+       ($1,$2,'industry-gap-agent','training.recommend','Add SQL practice: recruiter demand exceeds verified student coverage.','{"skill":"sql","demand":68,"coverage":42}','["Demo baseline recommendation; approval remains with the officer."]',false,'proposed'),
+       ($3,$2,'scheduling-agent','drive.allocate','Allocate Nimbus Cloudworks for the demo backend drive.',$4,'["A demo recruiter reply suggested the role and capacity.","Officer approval is required before scheduling."]',false,'proposed')
+     on conflict do nothing`,
+    [baseId + 6_000, tenantId, baseId + 6_001, JSON.stringify({ outbox_id: baseId + 4_001, company_id: "nit-c01", title: "Backend Engineer", role: "backend", ctc: 12, capacity: 12, starts_at: new Date(Date.now() + 14 * DAY).toISOString(), ends_at: new Date(Date.now() + 14 * DAY + 4 * 3_600_000).toISOString(), venue: "Main Auditorium", round_structure: ["Assessment", "Interview"] })],
+  );
+
+  const baselineAudits = [
+    { action: "demo.baseline_ready", entity: "tenant", id: tenantId, data: { driveId, attemptId, evidenceItems: evidence.length, aptitudeQuestions: aptitudeRows.length } },
+    { action: "demo.mock_seeded", entity: "mock_attempt", id: String(attemptId), data: { studentId: "nit-s001", role: "backend" } },
+    { action: "demo.reply_seeded", entity: "mail_outbox", id: String(baseId + 4_001), data: { companyId: "nit-c01" } },
+  ];
+  for (const entry of baselineAudits) {
+    const exists = (await db.query(
+      "select 1 from audit_log where tenant_id=$1 and action=$2 and entity=$3 and entity_id=$4",
+      [tenantId, entry.action, entry.entity, entry.id],
+    )).rows[0];
+    if (!exists) await audit(db, tenantId, "system", entry.action, entry.entity, entry.id, entry.data);
+  }
+
+  const sequenceSync = [
+    ["evidence", "evidence_id_seq"], ["questions", "questions_id_seq"], ["interview_questions", "interview_questions_id_seq"],
+    ["mock_attempts", "mock_attempts_id_seq"], ["learning_paths", "learning_paths_id_seq"], ["drives", "drives_id_seq"],
+    ["job_descriptions", "job_descriptions_id_seq"], ["drive_events", "drive_events_id_seq"],
+    ["eligibility_decisions", "eligibility_decisions_id_seq"], ["applications", "applications_id_seq"],
+    ["mail_templates", "mail_templates_id_seq"], ["mail_outbox", "mail_outbox_id_seq"],
+    ["interventions", "interventions_id_seq"], ["agent_actions", "agent_actions_id_seq"],
+  ] as const;
+  await db.query(sequenceSync.map(([table, sequence]) =>
+    `select setval('${sequence}', greatest((select coalesce(max(id), 1) from ${table}), (select last_value from ${sequence})))`,
+  ).join(" union all "));
 }
 
 async function insertMany(db: SeedDatabase, table: string, rows: Row[]): Promise<void> {

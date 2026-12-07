@@ -1,7 +1,7 @@
 "use server";
 import { randomBytes } from "node:crypto";
 import { cookies } from "next/headers";
-import { redirect } from "next/navigation";
+import { redirect, unstable_rethrow } from "next/navigation";
 import { audit } from "@/lib/audit";
 import { homeFor, SESSION_COOKIE, type Role } from "@/lib/auth";
 import { ensureDemoSeeded, one, withSystem, withTenant } from "@/lib/db";
@@ -20,10 +20,24 @@ export async function login(form: FormData): Promise<void> {
   if (!email || !password) authStatus(form, "Enter your email and password.");
 
   const supabase = await createSupabaseServerClient();
-  const { error: signInError } = await supabase.auth.signInWithPassword({ email, password });
+  let signInError: Error | null;
+  try {
+    ({ error: signInError } = await supabase.auth.signInWithPassword({ email, password }));
+  } catch (error) {
+    unstable_rethrow(error);
+    authStatus(form, "Sign-in is temporarily unavailable. Please try again.");
+  }
   if (signInError) authStatus(form, "Sign-in failed. Check your credentials or contact your administrator.");
 
-  const { data, error } = await supabase.auth.getClaims();
+  let data: Awaited<ReturnType<typeof supabase.auth.getClaims>>["data"];
+  let error: Awaited<ReturnType<typeof supabase.auth.getClaims>>["error"];
+  try {
+    ({ data, error } = await supabase.auth.getClaims());
+  } catch (claimError) {
+    unstable_rethrow(claimError);
+    await supabase.auth.signOut();
+    authStatus(form, "Unable to verify your sign-in. Please try again.");
+  }
   const authUserId = data?.claims?.sub;
   if (error || typeof authUserId !== "string") {
     await supabase.auth.signOut();
@@ -37,7 +51,13 @@ export async function login(form: FormData): Promise<void> {
     await supabase.auth.signOut();
     authStatus(form, "This account has not been provisioned. Contact your administrator.");
   }
-  if (user.tenant_id) await withTenant(user.tenant_id, (tx) => audit(tx, user.tenant_id!, `${user.role}:${user.id}`, "auth.login", "user", user.id));
+  try {
+    if (user.tenant_id) await withTenant(user.tenant_id, (tx) => audit(tx, user.tenant_id!, `${user.role}:${user.id}`, "auth.login", "user", user.id));
+  } catch (auditError) {
+    unstable_rethrow(auditError);
+    await supabase.auth.signOut();
+    authStatus(form, "We could not complete sign-in. Please try again.");
+  }
   redirect(homeFor(user.role));
 }
 
@@ -46,16 +66,27 @@ export async function demoSignIn(form: FormData): Promise<void> {
   if (!demoModeEnabled()) authStatus(form, "Demo sign-in is disabled.");
   if (!DEMO_PERSONA_IDS.includes(userId)) authStatus(form, "Unknown demo persona.");
 
-  await ensureDemoSeeded();
-  const user = await withSystem((tx) => one<{ id: string; role: Role; tenant_id: string | null }>(
-    tx, "select id, role, tenant_id from users where id = $1", [userId],
-  ));
+  let user: { id: string; role: Role; tenant_id: string | null } | undefined;
+  try {
+    await ensureDemoSeeded();
+    user = await withSystem((tx) => one<{ id: string; role: Role; tenant_id: string | null }>(
+      tx, "select id, role, tenant_id from users where id = $1", [userId],
+    ));
+  } catch (error) {
+    unstable_rethrow(error);
+    authStatus(form, "The demo workspace is temporarily unavailable. Please try again.");
+  }
   if (!user) authStatus(form, "Demo persona could not be provisioned.");
 
   const token = randomBytes(32).toString("hex");
-  await withSystem((tx) => tx.query("insert into sessions (token, user_id) values ($1, $2)", [token, user.id]));
-  if (user.tenant_id) await withTenant(user.tenant_id, (tx) => audit(tx, user.tenant_id!, `${user.role}:${user.id}`, "auth.login", "user", user.id));
-  (await cookies()).set(SESSION_COOKIE, token, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 60 * 60 * 12 });
+  try {
+    await withSystem((tx) => tx.query("insert into sessions (token, user_id) values ($1, $2)", [token, user.id]));
+    if (user.tenant_id) await withTenant(user.tenant_id, (tx) => audit(tx, user.tenant_id!, `${user.role}:${user.id}`, "auth.login", "user", user.id));
+    (await cookies()).set(SESSION_COOKIE, token, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 60 * 60 * 12 });
+  } catch (error) {
+    unstable_rethrow(error);
+    authStatus(form, "We could not start the demo session. Please try again.");
+  }
   redirect(homeFor(user.role));
 }
 
@@ -72,11 +103,17 @@ export async function requestAccount(form: FormData): Promise<void> {
   if (!isSupabaseAuthConfigured()) authStatus(form, "Account creation is not configured here. Contact your institution administrator.");
 
   const supabase = await createSupabaseServerClient();
-  const { error } = await supabase.auth.signUp({
-    email,
-    password,
-    options: { data: { name, requested_role: requestedRole, institution } },
-  });
+  let error: Error | null;
+  try {
+    ({ error } = await supabase.auth.signUp({
+      email,
+      password,
+      options: { data: { name, requested_role: requestedRole, institution } },
+    }));
+  } catch (signupError) {
+    unstable_rethrow(signupError);
+    authStatus(form, "Account requests are temporarily unavailable. Please try again.");
+  }
   if (error) {
     authStatus(form, "We could not submit your request. Public sign-up may be restricted; contact your institution administrator.");
   }
@@ -90,12 +127,24 @@ export async function requestAccount(form: FormData): Promise<void> {
 export async function logout(): Promise<void> {
   const jar = await cookies();
   const token = jar.get(SESSION_COOKIE)?.value;
-  if (token) await withSystem((tx) => tx.query("delete from sessions where token = $1", [token]));
+  if (token) {
+    try {
+      await withSystem((tx) => tx.query("delete from sessions where token = $1", [token]));
+    } catch (error) {
+      unstable_rethrow(error);
+      redirect("/?msg=!We could not end your session. Please try again.");
+    }
+  }
   jar.delete(SESSION_COOKIE);
   if (isSupabaseAuthConfigured()) {
     const supabase = await createSupabaseServerClient();
-    const { error } = await supabase.auth.signOut();
-    if (error) throw new Error(`Could not sign out from Supabase Auth: ${error.message}`);
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) redirect("/?msg=!We could not end your session. Please try again.");
+    } catch (error) {
+      unstable_rethrow(error);
+      redirect("/?msg=!We could not end your session. Please try again.");
+    }
   }
   redirect("/");
 }

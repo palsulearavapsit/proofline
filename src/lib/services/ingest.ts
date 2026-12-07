@@ -1,4 +1,5 @@
 import "server-only";
+import { unstable_rethrow } from "next/navigation";
 import { extractSkills, LANGUAGE_SKILLS } from "../taxonomy";
 import { scoreCommitCoherence, type CommitIdentity } from "../engine/commit-coherence";
 
@@ -19,11 +20,23 @@ export interface NewEvidence {
 async function gh<T>(path: string): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/vnd.github+json", "User-Agent": "placement-iq" };
   if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-  const res = await fetch(`https://api.github.com${path}`, { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) });
+  let res: Response;
+  try {
+    res = await fetch(`https://api.github.com${path}`, { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) });
+  } catch (error) {
+    unstable_rethrow(error);
+    throw new Error(error instanceof Error && error.name === "TimeoutError"
+      ? "GitHub took too long to respond. Try again later."
+      : "Could not connect to GitHub. Try again later.");
+  }
   if (res.status === 404) throw new Error("GitHub user not found. Check the username.");
   if (res.status === 403 || res.status === 429) throw new Error("GitHub rate limit reached. Try again later or set GITHUB_TOKEN.");
   if (!res.ok) throw new Error(`GitHub returned ${res.status}`);
-  return res.json() as Promise<T>;
+  try {
+    return await res.json() as T;
+  } catch {
+    throw new Error("GitHub returned an unreadable response. Try again later.");
+  }
 }
 
 interface GhRepo {
@@ -128,12 +141,25 @@ export async function ingestLeetcode(username: string): Promise<NewEvidence> {
   if (!LC_USER.test(username)) throw new Error("That is not a valid LeetCode username.");
   const query = `query($u: String!) { matchedUser(username: $u) { submitStatsGlobal { acSubmissionNum { difficulty count } }
     tagProblemCounts { advanced { tagName problemsSolved } intermediate { tagName problemsSolved } fundamental { tagName problemsSolved } } } }`;
-  const res = await fetch("https://leetcode.com/graphql", {
-    method: "POST", headers: { "Content-Type": "application/json", Referer: "https://leetcode.com" },
-    body: JSON.stringify({ query, variables: { u: username } }), cache: "no-store", signal: AbortSignal.timeout(10_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch("https://leetcode.com/graphql", {
+      method: "POST", headers: { "Content-Type": "application/json", Referer: "https://leetcode.com" },
+      body: JSON.stringify({ query, variables: { u: username } }), cache: "no-store", signal: AbortSignal.timeout(10_000),
+    });
+  } catch (error) {
+    unstable_rethrow(error);
+    throw new Error(error instanceof Error && error.name === "TimeoutError"
+      ? "LeetCode took too long to respond. Try again later."
+      : "Could not connect to LeetCode. Try again later.");
+  }
   if (!res.ok) throw new Error(`LeetCode returned ${res.status}. Their public API sometimes blocks servers; try again later.`);
-  const json = (await res.json()) as { data?: { matchedUser?: { submitStatsGlobal: { acSubmissionNum: { difficulty: string; count: number }[] }; tagProblemCounts: Record<string, { tagName: string; problemsSolved: number }[]> } | null } };
+  let json: { data?: { matchedUser?: { submitStatsGlobal: { acSubmissionNum: { difficulty: string; count: number }[] }; tagProblemCounts: Record<string, { tagName: string; problemsSolved: number }[]> } | null } };
+  try {
+    json = await res.json();
+  } catch {
+    throw new Error("LeetCode returned an unreadable response. Try again later.");
+  }
   const u = json.data?.matchedUser;
   if (!u) throw new Error("LeetCode user not found.");
   const n = (d: string) => u.submitStatsGlobal.acSubmissionNum.find((x) => x.difficulty === d)?.count ?? 0;

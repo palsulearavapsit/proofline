@@ -1,6 +1,6 @@
 "use server";
 import { createHash, randomUUID } from "node:crypto";
-import { redirect } from "next/navigation";
+import { redirect, unstable_rethrow } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { audit } from "@/lib/audit";
 import { actorOf, requireRole } from "@/lib/auth";
@@ -25,6 +25,9 @@ async function me() {
 }
 const back = (path: string, msg: string): never => redirect(`${path}?msg=${encodeURIComponent(msg)}`);
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong");
+const validId = (id: number) => Number.isSafeInteger(id) && id > 0;
+const safeBackPath = (value: string | null, fallback: string) =>
+  value && /^\/(?!\/)/.test(value) && !/[\\\r\n]/.test(value) ? value : fallback;
 
 async function insertEvidence(tx: Tx, tid: string, sid: string, e: NewEvidence | (Omit<NewEvidence, "type" | "url"> & { type: string; url: string | null })) {
   await tx.query("insert into evidence (tenant_id, student_id, type, source, title, url, details, skills, observed_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
@@ -102,9 +105,9 @@ export async function linkGithub(form: FormData) {
   const blocked = await withTenant(tid, (tx) => guardIngest(tx, sid, "github_ingest"));
   if (blocked) back("/student/profile", `!${blocked}`);
   const student = await withTenant(tid, (tx) => getStudent(tx, sid));
-  if (!student) throw new Error("Student not found");
+  if (!student) return back("/student/profile", "!Your student record could not be found. Contact your placement office.");
   let ev: NewEvidence[] = [];
-  try { ev = await ingestGithub(username, student.email); } catch (e) { back("/student/profile", `!${errMsg(e)}`); }
+  try { ev = await ingestGithub(username, student.email); } catch (e) { unstable_rethrow(e); back("/student/profile", `!${errMsg(e)}`); }
   const res = await withTenant(tid, async (tx) => {
     await tx.query("update students set github=$2 where id=$1", [sid, username]);
     await tx.query(
@@ -137,6 +140,7 @@ export interface DefenseChallenge {
 
 export async function startRepoDefense(skill: string, evidenceId: number): Promise<DefenseChallenge> {
   const { sid, tid } = await me();
+  if (!SKILL_BY_ID[skill] || !validId(evidenceId)) throw new Error("Choose a valid skill and repository.");
   return withTenant(tid, async (tx) => {
     const skillRow = await one<{ state: string; evidence_ids: number[] }>(
       tx, "select state, evidence_ids from student_skills where student_id=$1 and skill=$2", [sid, skill],
@@ -169,14 +173,15 @@ export async function startRepoDefense(skill: string, evidenceId: number): Promi
 
 export async function submitRepoDefense(runId: string, code: string): Promise<{ status: "passed" | "failed" | "expired"; passed: number; total: number; error?: string }> {
   const { sid, tid, actor } = await me();
-  if (!/^[\da-f-]{36}$/i.test(runId)) throw new Error("Invalid defense run.");
+  if (!/^[\da-f-]{36}$/i.test(runId)) return { status: "failed", passed: 0, total: 0, error: "Invalid defense run." };
+  if (typeof code !== "string" || code.length > 20_000) return { status: "failed", passed: 0, total: 0, error: "Keep your submission under 20,000 characters." };
   const run = await withTenant(tid, (tx) => one<{
     id: string; skill: string; evidence_id: number; status: string; challenge: {
       tests: { input: unknown[]; expected: unknown }[];
     }; expires_at: string | Date;
   }>(tx, "select id, skill, evidence_id, status, challenge, expires_at from repo_defense_runs where id=$1 and student_id=$2", [runId, sid]));
-  if (!run) throw new Error("Defense run not found.");
-  if (run.status !== "pending") throw new Error("This defense run has already been submitted.");
+  if (!run) return { status: "failed", passed: 0, total: 0, error: "Defense run not found." };
+  if (run.status !== "pending") return { status: "failed", passed: 0, total: run.challenge.tests.length, error: "This defense run has already been submitted." };
   if (new Date(run.expires_at).getTime() <= Date.now()) {
     await withTenant(tid, (tx) => tx.query("update repo_defense_runs set status='expired' where id=$1 and student_id=$2 and status='pending'", [runId, sid]));
     return { status: "expired", passed: 0, total: run.challenge.tests.length, error: "The two-minute challenge window has ended." };
@@ -192,7 +197,7 @@ export async function submitRepoDefense(runId: string, code: string): Promise<{ 
        where id=$1 and student_id=$2 and status='pending' and expires_at > now() returning id`,
       [runId, sid, transition.status, result.passed, result.total, codeHash],
     );
-    if (!updated) throw new Error("This challenge expired or was already submitted.");
+    if (!updated) return { status: "failed" as const, passed: 0, total: run.challenge.tests.length, error: "This challenge expired or was already submitted." };
     if (transition.status === "passed") {
       await insertEvidence(tx, tid, sid, {
         type: "assessment", source: "Live repo defense", title: `Live repo defense: ${run.skill}`, url: null,
@@ -219,7 +224,7 @@ export async function linkLeetcode(form: FormData) {
   const blocked = await withTenant(tid, (tx) => guardIngest(tx, sid, "leetcode_ingest"));
   if (blocked) back("/student/profile", `!${blocked}`);
   let ev: NewEvidence | null = null;
-  try { ev = await ingestLeetcode(username); } catch (e) { back("/student/profile", `!${errMsg(e)}`); }
+  try { ev = await ingestLeetcode(username); } catch (e) { unstable_rethrow(e); back("/student/profile", `!${errMsg(e)}`); }
   await withTenant(tid, async (tx) => {
     await tx.query("update students set leetcode=$2 where id=$1", [sid, username]);
     await tx.query("delete from evidence where student_id=$1 and type='leetcode'", [sid]);
@@ -280,7 +285,7 @@ export async function setTargetRole(form: FormData) {
     await tx.query("update students set target_role=$2 where id=$1", [sid, role]);
     await audit(tx, tid, actor, "profile.target_role", "student", sid, { role });
   });
-  back(String(form.get("back") ?? "/student/targets"), `Target role set to ${ROLE_BY_ID[role].name}.`);
+  back(safeBackPath(form.get("back")?.toString() ?? null, "/student/targets"), `Target role set to ${ROLE_BY_ID[role].name}.`);
 }
 
 // ---------------- Mock drive ----------------
@@ -288,47 +293,57 @@ export async function startMock(form: FormData) {
   const { sid, tid } = await me();
   const role = String(form.get("role"));
   if (!ROLE_BY_ID[role]) back("/student/mock", "!Pick a role");
-  const id = await withTenant(tid, async (tx) => {
+  const result = await withTenant(tid, async (tx) => {
     const n = Number((await one<{ n: number }>(tx, "select count(*) n from mock_attempts where student_id=$1", [sid]))?.n ?? 0);
     const bank = await rows<{ id: number; topic: string }>(tx, "select id, topic from questions where kind='aptitude' and active");
-    if (bank.length < 30) throw new Error("Question bank has fewer than 30 active aptitude questions");
+    if (bank.length < 30) return { error: "The mock question bank is temporarily unavailable. Please contact your placement office." };
     const seed = `${sid}-${n + 1}-${Date.now()}`;
     const apt = pickAptitudeSet(bank, seed).map((q) => q.id);
     const coding = pickMachineSet(seed);
     const qs = await rows<{ id: number }>(tx, "select id from interview_questions where role=$1 and status='approved' order by random() limit 5", [role]);
     const r = await one<{ id: number }>(tx, "insert into mock_attempts (tenant_id, student_id, role, stage, aptitude, coding, interview) values ($1,$2,$3,'aptitude',$4,$5,$6) returning id",
       [tid, sid, role, JSON.stringify({ ids: apt }), JSON.stringify({ problems: coding }), JSON.stringify({ ids: qs.map((q) => q.id) })]);
-    return r!.id;
+    if (!r) return { error: "Could not start the mock drive. Please try again." };
+    return { id: r.id };
   });
-  redirect(`/student/mock/${id}`);
+  if ("error" in result) back("/student/mock", `!${result.error}`);
+  redirect(`/student/mock/${result.id}`);
 }
 
 async function attemptFor(tx: Tx, sid: string, id: number) {
-  const a = await one<{ id: number; stage: string; role: string; aptitude: Record<string, unknown>; coding: Record<string, unknown>; interview: Record<string, unknown> }>(tx,
+  return one<{ id: number; stage: string; role: string; aptitude: Record<string, unknown>; coding: Record<string, unknown>; interview: Record<string, unknown> }>(tx,
     "select * from mock_attempts where id=$1 and student_id=$2", [id, sid]);
-  if (!a) throw new Error("Attempt not found");
-  return a;
 }
 
 export async function submitAptitude(form: FormData) {
   const { sid, tid } = await me();
   const id = Number(form.get("attempt"));
-  await withTenant(tid, async (tx) => {
+  if (!validId(id)) back("/student/mock", "!Choose a valid mock attempt.");
+  const found = await withTenant(tid, async (tx) => {
     const a = await attemptFor(tx, sid, id);
-    if (a.stage !== "aptitude") return;
+    if (!a) return false;
+    if (a.stage !== "aptitude") return true;
     const ids = a.aptitude.ids as number[];
     const qs = await rows<{ id: number; topic: string; answer: string }>(tx, "select id, topic, answer from questions where id = any($1)", [ids]);
     const byId = new Map(qs.map((q) => [q.id, q]));
-    const graded = ids.map((qid) => ({ id: qid, topic: byId.get(qid)!.topic, chosen: String(form.get(`q${qid}`) ?? ""), correct: String(form.get(`q${qid}`) ?? "") === byId.get(qid)!.answer }));
+    const graded = ids.flatMap((qid) => {
+      const question = byId.get(qid);
+      return question ? [{ id: qid, topic: question.topic, chosen: String(form.get(`q${qid}`) ?? ""), correct: String(form.get(`q${qid}`) ?? "") === question.answer }] : [];
+    });
+    if (graded.length !== ids.length) return false;
     await tx.query("update mock_attempts set stage='coding', aptitude=$2 where id=$1", [id, JSON.stringify({ ids, graded, correct: graded.filter((g) => g.correct).length })]);
+    return true;
   });
+  if (!found) back("/student/mock", "!Mock attempt not found. Start a new mock drive.");
   redirect(`/student/mock/${id}`);
 }
 
 export async function submitCoding(form: FormData) {
   const { sid, tid } = await me();
   const id = Number(form.get("attempt"));
+  if (!validId(id)) back("/student/mock", "!Choose a valid mock attempt.");
   const a = await withTenant(tid, (tx) => attemptFor(tx, sid, id));
+  if (!a) return back("/student/mock", "!Mock attempt not found. Start a new mock drive.");
   if (a.stage !== "coding") redirect(`/student/mock/${id}`);
   const rawProblems = a.coding.problems as (number | { language?: string; problemIndex?: number })[];
   const problems = rawProblems.map((ref) => typeof ref === "number"
@@ -339,29 +354,34 @@ export async function submitCoding(form: FormData) {
     const code = String(form.get(`code${i}`) ?? "");
     if (ref.language === "sql") {
       const problem = SQL_MACHINE_PROBLEMS[ref.problemIndex];
-      if (!problem) throw new Error("SQL machine-test problem not found");
+      if (!problem) back(`/student/mock/${id}`, "!This machine-test is unavailable. Restart the mock drive.");
       const run = await gradeSqlSolution(problem.id, code);
       results.push({ title: problem.title, topic: "sql", language: "sql", passed: run.passed, total: run.total, error: run.error, code: code.slice(0, 20_000) });
     } else {
       const p = CODING_BANK[ref.problemIndex];
-      if (!p) throw new Error("JavaScript machine-test problem not found");
+      if (!p) back(`/student/mock/${id}`, "!This machine-test is unavailable. Restart the mock drive.");
       const run = await runTests(code, p.tests);
       results.push({ title: p.title, topic: "dsa", language: "javascript", passed: run.passed, total: run.total, error: run.error, code: code.slice(0, 20_000) });
     }
   }
-  await withTenant(tid, async (tx) => {
+  const updated = await withTenant(tid, async (tx) => {
     const updated = await one(tx, "update mock_attempts set stage='interview', coding=$2 where id=$1 and student_id=$3 and stage='coding' returning id", [id, JSON.stringify({ problems, results }), sid]);
-    if (!updated) throw new Error("This machine-test round was already submitted.");
+    return Boolean(updated);
   });
+  if (!updated) {
+    back(`/student/mock/${id}`, "!This machine-test round was already submitted.");
+  }
   redirect(`/student/mock/${id}`);
 }
 
 export async function submitInterview(form: FormData) {
   const { sid, tid, actor } = await me();
   const id = Number(form.get("attempt"));
-  await withTenant(tid, async (tx) => {
+  if (!validId(id)) back("/student/mock", "!Choose a valid mock attempt.");
+  const found = await withTenant(tid, async (tx) => {
     const a = await attemptFor(tx, sid, id);
-    if (a.stage !== "interview") return;
+    if (!a) return false;
+    if (a.stage !== "interview") return true;
     const qs = await rows<{ id: number; topic: string; prompt: string; rubric: string[][] }>(tx, "select * from interview_questions where id = any($1)", [a.interview.ids as number[]]);
     const answers = qs.map((q) => {
       const text = String(form.get(`a${q.id}`) ?? "").slice(0, 4000);
@@ -401,21 +421,24 @@ export async function submitInterview(form: FormData) {
     await tx.query("insert into learning_paths (tenant_id, student_id, role, items, basis) values ($1,$2,$3,$4,$5)", [tid, sid, a.role, JSON.stringify(items), JSON.stringify({ report: report.summary, attempt: id })]);
     await tx.query("insert into agent_actions (tenant_id, agent, kind, summary, payload, status) values ($1,'gap-bridging-agent','path.generate',$2,$3,'auto_applied')",
       [tid, `Built a ${items.length}-task learning path from mock drive #${id}`, JSON.stringify({ studentId: sid, weak: report.weak.map((w) => w.skill) })]);
+    return true;
   });
+  if (!found) back("/student/mock", "!Mock attempt not found. Start a new mock drive.");
   redirect(`/student/mock/${id}`);
 }
 
 export async function updatePathItem(form: FormData) {
   const { sid, tid, actor } = await me();
   const pathId = Number(form.get("path"));
+  if (!validId(pathId)) back("/student/path", "!Choose a valid learning path.");
   const itemId = String(form.get("item"));
   const submission = String(form.get("submission") ?? "").trim();
   let msg = "Marked done.";
   await withTenant(tid, async (tx) => {
     const p = await one<{ items: PathItem[] }>(tx, "select items from learning_paths where id=$1 and student_id=$2", [pathId, sid]);
-    if (!p) throw new Error("Path not found");
+    if (!p) { msg = "!Learning path not found."; return; }
     const item = p.items.find((i) => i.id === itemId);
-    if (!item) throw new Error("Task not found");
+    if (!item) { msg = "!Task not found in this learning path."; return; }
     let status: PathItem["status"] = "done";
     if (item.kind === "project") {
       const m = submission.match(/^https:\/\/github\.com\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})\/?$/);
@@ -437,6 +460,7 @@ export async function updatePathItem(form: FormData) {
 export async function applyDrive(form: FormData) {
   const { sid, tid, actor } = await me();
   const driveId = Number(form.get("drive"));
+  if (!validId(driveId)) back("/student/drives", "!Choose a valid drive.");
   const msg = await withTenant(tid, async (tx) => {
     const d = await one<{ ctc: string; rules: never; status: string }>(tx, "select d.ctc, d.status, r.rules from drives d join rule_sets r on r.id=d.rule_set_id where d.id=$1", [driveId]);
     if (!d || !["scheduled", "open"].includes(d.status)) return "!This drive is not accepting applications";
@@ -454,12 +478,15 @@ export async function appeal(form: FormData) {
   const { sid, tid, actor } = await me();
   const decisionId = Number(form.get("decision"));
   const reason = String(form.get("reason") ?? "").trim().slice(0, 1000);
+  if (!validId(decisionId)) back("/student/drives", "!Choose a valid eligibility decision.");
   if (reason.length < 10) back("/student/drives", "!Explain your appeal in a sentence or two");
-  await withTenant(tid, async (tx) => {
+  const found = await withTenant(tid, async (tx) => {
     const d = await one<{ id: number }>(tx, "select id from eligibility_decisions where id=$1 and student_id=$2", [decisionId, sid]);
-    if (!d) throw new Error("Decision not found");
+    if (!d) return false;
     await tx.query("insert into appeals (tenant_id, decision_id, student_id, reason) values ($1,$2,$3,$4)", [tid, decisionId, sid, reason]);
     await audit(tx, tid, actor, "appeal.filed", "eligibility_decision", decisionId, { reason });
+    return true;
   });
+  if (!found) back("/student/drives", "!This eligibility decision could not be found.");
   back("/student/drives", "Appeal filed. The T&P officer will review the exact rule version and inputs used.");
 }
