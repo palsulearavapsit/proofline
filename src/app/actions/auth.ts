@@ -4,7 +4,8 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { audit } from "@/lib/audit";
 import { homeFor, SESSION_COOKIE, type Role } from "@/lib/auth";
-import { one, withSystem, withTenant } from "@/lib/db";
+import { ensureDemoSeeded, one, withSystem, withTenant } from "@/lib/db";
+import { DEMO_PERSONA_IDS, demoModeEnabled } from "@/lib/demo-personas";
 import { createSupabaseServerClient, isSupabaseAuthConfigured } from "@/lib/supabase/server";
 
 function authStatus(form: FormData, message: string): never {
@@ -13,18 +14,6 @@ function authStatus(form: FormData, message: string): never {
 }
 
 export async function login(form: FormData): Promise<void> {
-  const userId = String(form.get("userId") ?? "");
-  const demoModeEnabled = process.env.NODE_ENV !== "production" || process.env.PROOFLINE_DEMO_MODE === "true";
-  if (userId && demoModeEnabled) {
-    const user = await withSystem((tx) => one<{ id: string; role: Role; tenant_id: string | null }>(tx, "select id, role, tenant_id from users where id = $1", [userId]));
-    if (!user) authStatus(form, "Unknown demo user.");
-    const token = randomBytes(32).toString("hex");
-    await withSystem((tx) => tx.query("insert into sessions (token, user_id) values ($1, $2)", [token, user.id]));
-    if (user.tenant_id) await withTenant(user.tenant_id, (tx) => audit(tx, user.tenant_id!, `${user.role}:${user.id}`, "auth.login", "user", user.id));
-    (await cookies()).set(SESSION_COOKIE, token, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 60 * 60 * 12 });
-    redirect(homeFor(user.role));
-  }
-
   if (!isSupabaseAuthConfigured()) authStatus(form, "Supabase Auth is not configured.");
   const email = String(form.get("email") ?? "").trim();
   const password = String(form.get("password") ?? "");
@@ -49,6 +38,24 @@ export async function login(form: FormData): Promise<void> {
     authStatus(form, "This account has not been provisioned. Contact your administrator.");
   }
   if (user.tenant_id) await withTenant(user.tenant_id, (tx) => audit(tx, user.tenant_id!, `${user.role}:${user.id}`, "auth.login", "user", user.id));
+  redirect(homeFor(user.role));
+}
+
+export async function demoSignIn(form: FormData): Promise<void> {
+  const userId = String(form.get("userId") ?? "");
+  if (!demoModeEnabled()) authStatus(form, "Demo sign-in is disabled.");
+  if (!DEMO_PERSONA_IDS.includes(userId)) authStatus(form, "Unknown demo persona.");
+
+  await ensureDemoSeeded();
+  const user = await withSystem((tx) => one<{ id: string; role: Role; tenant_id: string | null }>(
+    tx, "select id, role, tenant_id from users where id = $1", [userId],
+  ));
+  if (!user) authStatus(form, "Demo persona could not be provisioned.");
+
+  const token = randomBytes(32).toString("hex");
+  await withSystem((tx) => tx.query("insert into sessions (token, user_id) values ($1, $2)", [token, user.id]));
+  if (user.tenant_id) await withTenant(user.tenant_id, (tx) => audit(tx, user.tenant_id!, `${user.role}:${user.id}`, "auth.login", "user", user.id));
+  (await cookies()).set(SESSION_COOKIE, token, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 60 * 60 * 12 });
   redirect(homeFor(user.role));
 }
 

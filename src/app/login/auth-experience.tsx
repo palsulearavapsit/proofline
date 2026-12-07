@@ -3,17 +3,10 @@
 import Link from "next/link";
 import { useState, type ReactNode } from "react";
 import { useFormStatus } from "react-dom";
-import { login, requestAccount } from "@/app/actions/auth";
+import { demoSignIn, login, requestAccount } from "@/app/actions/auth";
 import { Flash } from "@/components/ui";
 import { Wordmark } from "@/components/shell";
-
-export interface DemoPersona {
-  id: string;
-  name: string;
-  label: string;
-  description: string;
-  institution: string;
-}
+import type { DemoPersona } from "@/lib/demo-personas";
 
 function SubmitButton({ children, pendingLabel }: { children: ReactNode; pendingLabel: string }) {
   const { pending } = useFormStatus();
@@ -180,10 +173,10 @@ export function AuthExperience({
                 <p className="mb-3 text-[10px] leading-4 text-ink-2">Jump directly into a role workspace. Demo sessions remain tenant-scoped.</p>
                 <div className="grid gap-2 sm:grid-cols-2">
                   {personas.map((persona) => (
-                    <form key={persona.id} action={login}>
+                    <form key={persona.id} action={demoSignIn}>
                       <input type="hidden" name="userId" value={persona.id} />
                       <input type="hidden" name="returnTo" value="/login" />
-                      <button className="group/card flex min-h-[68px] w-full items-center justify-between gap-3 rounded-lg border border-line bg-white px-3 py-2.5 text-left transition-colors hover:border-[#9db6a4] hover:bg-[#f8faf7] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#17643d]">
+                      <button type="submit" className="group/card flex min-h-[68px] w-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-line bg-white px-3 py-2.5 text-left transition-colors hover:border-[#9db6a4] hover:bg-[#f8faf7] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#17643d]">
                         <span className="min-w-0">
                           <span className="block truncate text-xs font-bold text-ink">{persona.label}</span>
                           <span className="mt-0.5 block truncate text-[10px] text-ink-2">{persona.name} · {persona.institution}</span>

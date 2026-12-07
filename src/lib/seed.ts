@@ -9,6 +9,7 @@ import { evaluate } from "./engine/eligibility";
 import { roleGap } from "./engine/gap";
 import { ROLES, extractSkills, LANGUAGE_SKILLS } from "./taxonomy";
 import { int, pick, rng, shuffle } from "./rand";
+import { DEMO_PERSONAS } from "./demo-personas";
 
 type Row = Record<string, unknown>;
 interface SeedDatabase {
@@ -16,6 +17,83 @@ interface SeedDatabase {
 }
 
 const DAY = 86_400_000;
+
+export async function seedDemoPersonas(db: SeedDatabase): Promise<void> {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  await db.query("insert into universities (id, name) values ($1, $2) on conflict (id) do nothing", [
+    "wstu", "Western State Technical University",
+  ]);
+  await db.query(
+    `insert into tenants (id, university_id, name, code, city, config, sign_public_key, sign_private_key)
+     values ($1, $2, $3, $4, $5, $6, $7, $8)
+     on conflict (id) do nothing`,
+    [
+      "nit", "wstu", "Northfield Institute of Technology", "NIT", "Pune",
+      JSON.stringify({ expiryDays: 365, minAssessmentPct: 60, retentionDays: 730, recruiterRateLimitPerHour: 120, storage: "shared-rls" }),
+      publicKey.export({ type: "spki", format: "pem" }).toString(),
+      privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    ],
+  );
+  await db.query(
+    `insert into companies (id, tenant_id, name, email, sector, contact, past_ctc, engagement)
+     values ($1, $2, $3, $4, $5, $6, $7, $8)
+     on conflict (id) do nothing`,
+    ["nit-c01", "nit", "Nimbus Cloudworks", "campus@nimbuscloudworks.example", "Cloud & SaaS", null, 12, 0],
+  );
+
+  const minorDob = new Date(Date.now() - (17 * 365 + 40) * DAY).toISOString().slice(0, 10);
+  const students = [
+    ["nit-s001", "nit", "Rahul Sharma", "NIT27001", "rahul.sharma@nit.example", "CSE", 2027, "M", "GEN", "2005-01-01", 7.8, 0, "backend", "Prof. R. Kale", false, null, null, JSON.stringify(["docker", "sql", "system_design"])],
+    ["nit-s900", "nit", "Sneha Patil", "NIT30900", "sneha.patil@nit.example", "CSE", 2030, "F", "GEN", minorDob, 8.6, 0, "frontend", "Prof. R. Kale", false, null, null, JSON.stringify(["javascript", "html_css"])],
+  ];
+  for (const student of students) {
+    await db.query(
+      `insert into students
+       (id, tenant_id, name, roll, email, branch, batch, gender, category, dob, cgpa, backlogs, target_role, mentor, parental_consent, outcome, outcome_ctc, claims)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+       on conflict (id) do nothing`,
+      student,
+    );
+  }
+
+  for (const persona of DEMO_PERSONAS) {
+    await db.query(
+      `insert into users (id, tenant_id, university_id, role, name, email, title, student_id, company_id, branch)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       on conflict (id) do update set tenant_id=excluded.tenant_id, university_id=excluded.university_id,
+         role=excluded.role, name=excluded.name, email=excluded.email, title=excluded.title,
+         student_id=excluded.student_id, company_id=excluded.company_id, branch=excluded.branch`,
+      [
+        persona.id,
+        persona.tenantId,
+        persona.universityId,
+        persona.role,
+        persona.name,
+        persona.email,
+        persona.title,
+        "studentId" in persona ? persona.studentId : null,
+        "companyId" in persona ? persona.companyId : null,
+        "branch" in persona ? persona.branch : null,
+      ],
+    );
+  }
+
+  for (const studentId of ["nit-s001", "nit-s900"]) {
+    const minor = studentId === "nit-s900";
+    for (const purpose of ["github_ingest", "leetcode_ingest", "recruiter_visibility", "analytics"]) {
+      await db.query(
+        `insert into consents (tenant_id, student_id, purpose, granted)
+         values ($1, $2, $3, $4) on conflict (student_id, purpose) do nothing`,
+        ["nit", studentId, purpose, !minor || purpose === "analytics"],
+      );
+    }
+  }
+  await db.query(
+    `insert into recruiter_access (tenant_id, user_id, status, approved_by)
+     values ('nit', 'nit-recruiter', 'approved', 'nit-officer')
+     on conflict (tenant_id, user_id) do update set status='approved', approved_by='nit-officer'`,
+  );
+}
 
 async function insertMany(db: SeedDatabase, table: string, rows: Row[]): Promise<void> {
   if (!rows.length) return;

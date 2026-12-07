@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, test } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { generateKeyPairSync } from "node:crypto";
 import { SCHEMA, rlsSql, TENANT_TABLES } from "@/lib/schema";
-import { seed } from "@/lib/seed";
+import { seed, seedDemoPersonas } from "@/lib/seed";
 import { audit, verifyChain, type ChainRow } from "@/lib/audit";
 import { signCredential, verifyCredential } from "@/lib/credentials";
 import { runTests } from "@/lib/sandbox";
@@ -28,6 +28,29 @@ beforeAll(async () => {
   await db.exec(SCHEMA);
   await db.exec(rlsSql());
   await seed(db);
+});
+
+describe("on-demand production demo persona seed", () => {
+  test("restores missing demo accounts idempotently", async () => {
+    await db.query("delete from users where id = $1", ["nit-hod"]);
+    await seedDemoPersonas(db);
+    await seedDemoPersonas(db);
+
+    const users = await db.query<{ id: string; name: string; role: string; tenant_id: string | null }>(
+      "select id, name, role, tenant_id from users where id = any($1::text[]) order by id",
+      [["nit-student", "nit-minor", "nit-officer", "nit-hod", "nit-recruiter", "u-uni"]],
+    );
+    expect(users.rows).toHaveLength(6);
+    expect(users.rows.find(({ id }) => id === "nit-hod")).toMatchObject({
+      name: "Dr. Anil Deshmukh",
+      role: "dept_head",
+      tenant_id: "nit",
+    });
+    const students = await db.query<{ n: number }>(
+      "select count(*) n from students where id in ('nit-s001', 'nit-s900') and tenant_id='nit'",
+    );
+    expect(Number(students.rows[0]?.n)).toBe(2);
+  });
 });
 
 describe("automated cross-tenant leak tests (Postgres RLS)", () => {

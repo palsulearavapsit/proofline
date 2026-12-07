@@ -2,7 +2,8 @@ import "server-only";
 import { PGlite } from "@electric-sql/pglite";
 import { Pool, type PoolClient } from "pg";
 import { SCHEMA, rlsSql } from "./schema";
-import { seed } from "./seed";
+import { seed, seedDemoPersonas } from "./seed";
+import { DEMO_PERSONA_IDS } from "./demo-personas";
 
 export interface Tx {
   query<T>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>;
@@ -137,6 +138,40 @@ export async function withTenant<T>(tenantId: string, fn: (tx: Tx) => Promise<T>
 export async function withSystem<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
   const db = await getDb();
   return inTransaction(db, fn);
+}
+
+export async function ensureDemoSeeded(): Promise<void> {
+  const db = await getDb();
+  await inTransaction(db, async (tx) => {
+    if (!(db instanceof PGlite)) {
+      await tx.query("select pg_advisory_xact_lock(hashtext($1))", ["proofline:demo-personas"]);
+    }
+    const state = await one<{
+      persona_count: string;
+      university: boolean;
+      tenant: boolean;
+      students: boolean;
+      company: boolean;
+      recruiter_access: boolean;
+    }>(
+      tx,
+      `select
+        (select count(*)::text from users
+         where id = any($1::text[])
+           and ((id = 'u-uni' and role = 'uni_admin' and tenant_id is null and university_id = 'wstu')
+             or (id <> 'u-uni' and tenant_id = 'nit'))) as persona_count,
+        exists(select 1 from universities where id = 'wstu') as university,
+        exists(select 1 from tenants where id = 'nit' and university_id = 'wstu') as tenant,
+        (select count(*) = 2 from students where id = any($2::text[]) and tenant_id = 'nit') as students,
+        exists(select 1 from companies where id = 'nit-c01' and tenant_id = 'nit') as company,
+        exists(select 1 from recruiter_access where tenant_id = 'nit' and user_id = 'nit-recruiter' and status = 'approved') as recruiter_access`,
+      [DEMO_PERSONA_IDS, ["nit-s001", "nit-s900"]],
+    );
+    if (
+      !state || Number(state.persona_count) !== DEMO_PERSONA_IDS.length || !state.university || !state.tenant ||
+      !state.students || !state.company || !state.recruiter_access
+    ) await seedDemoPersonas(tx);
+  });
 }
 
 export async function rows<T>(tx: Tx, sql: string, params: unknown[] = []): Promise<T[]> {
