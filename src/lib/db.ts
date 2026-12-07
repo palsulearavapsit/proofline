@@ -1,5 +1,6 @@
 import "server-only";
 import { PGlite } from "@electric-sql/pglite";
+import { Pool, type PoolClient } from "pg";
 import { SCHEMA, rlsSql } from "./schema";
 import { seed } from "./seed";
 
@@ -7,40 +8,110 @@ export interface Tx {
   query<T>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>;
 }
 
-const g = globalThis as unknown as { __piqDb?: Promise<PGlite> };
+type Database = PGlite | Pool;
 
-async function init(): Promise<PGlite> {
-  // In-memory by default so every server start is a clean, reproducible demo; set PGLITE_DATA_DIR to persist.
-  const db = new PGlite(process.env.PGLITE_DATA_DIR || undefined);
+const g = globalThis as unknown as { __piqDb?: Promise<Database> };
+
+async function transact<T>(client: PoolClient, fn: (tx: Tx) => Promise<T>): Promise<T> {
+  let releaseError: Error | undefined;
+  try {
+    await client.query("begin");
+    const result = await fn(client);
+    await client.query("commit");
+    return result;
+  } catch (error) {
+    try {
+      await client.query("rollback");
+    } catch (rollbackError) {
+      releaseError = rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError));
+      throw new AggregateError([error, rollbackError], "Database operation and rollback both failed.");
+    }
+    throw error;
+  } finally {
+    client.release(releaseError);
+  }
+}
+
+async function initializePGlite(db: PGlite): Promise<void> {
   const { rows } = await db.query<{ t: string | null }>("select to_regclass('public.tenants')::text as t");
   if (!rows[0]?.t) {
     await db.exec(SCHEMA);
     await db.exec(rlsSql());
     await seed(db);
   }
+}
+
+async function initializePostgres(pool: Pool): Promise<void> {
+  const client = await pool.connect();
+  await transact(client, async (tx) => {
+    await tx.query("select pg_advisory_xact_lock(hashtext($1))", ["proofline:database:init"]);
+    const { rows } = await tx.query<{ t: string | null }>("select to_regclass('public.tenants')::text as t");
+    if (!rows[0]?.t) {
+      await tx.query(SCHEMA);
+      await tx.query(rlsSql());
+      await seed(tx);
+    }
+  });
+}
+
+async function init(): Promise<Database> {
+  if (process.env.DATABASE_URL) {
+    const pool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      max: 1,
+      connectionTimeoutMillis: 10_000,
+    });
+    try {
+      await initializePostgres(pool);
+      return pool;
+    } catch (error) {
+      await pool.end();
+      throw error;
+    }
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("DATABASE_URL is required in production. Configure the Supabase Postgres connection string.");
+  }
+
+  const db = new PGlite(process.env.PGLITE_DATA_DIR || undefined);
+  await initializePGlite(db);
   return db;
 }
 
-export function getDb(): Promise<PGlite> {
+export function getDb(): Promise<Database> {
   if (!g.__piqDb) g.__piqDb = init().catch((e) => { g.__piqDb = undefined; throw e; });
   return g.__piqDb;
+}
+
+async function inTransaction<T>(db: Database, fn: (tx: Tx) => Promise<T>, tenantId?: string): Promise<T> {
+  const configureTenant = async (tx: Tx) => {
+    if (tenantId) {
+      await tx.query("set local role app_user");
+      await tx.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+    }
+    return fn(tx);
+  };
+
+  if (db instanceof PGlite) {
+    return db.transaction((tx) => configureTenant(tx as unknown as Tx));
+  }
+
+  const client: PoolClient = await db.connect();
+  return transact(client, configureTenant);
 }
 
 /** Run fn inside a transaction as the restricted app role, scoped to one college by Postgres RLS. */
 export async function withTenant<T>(tenantId: string, fn: (tx: Tx) => Promise<T>): Promise<T> {
   if (!tenantId) throw new Error("tenant scope required");
   const db = await getDb();
-  return db.transaction(async (tx) => {
-    await tx.query("set local role app_user");
-    await tx.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
-    return fn(tx as unknown as Tx);
-  });
+  return inTransaction(db, fn, tenantId);
 }
 
 /** System scope (sessions, tenant registry, global market data). Never used for tenant-owned rows. */
 export async function withSystem<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
   const db = await getDb();
-  return db.transaction(async (tx) => fn(tx as unknown as Tx));
+  return inTransaction(db, fn);
 }
 
 export async function rows<T>(tx: Tx, sql: string, params: unknown[] = []): Promise<T[]> {

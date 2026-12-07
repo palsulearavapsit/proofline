@@ -1,6 +1,5 @@
 // Deterministic demo data: one university, two colleges (tenants), realistic cohorts with evidence trails.
 // All names and companies are fictional.
-import type { PGlite } from "@electric-sql/pglite";
 import { generateKeyPairSync } from "node:crypto";
 import { audit } from "./audit";
 import { computeSkills, type EvidenceItem, type EvidenceType } from "./engine/skills";
@@ -12,9 +11,13 @@ import { ROLES, extractSkills, LANGUAGE_SKILLS } from "./taxonomy";
 import { int, pick, rng, shuffle } from "./rand";
 
 type Row = Record<string, unknown>;
+interface SeedDatabase {
+  query<T>(query: string, params?: unknown[]): Promise<{ rows: T[] }>;
+}
+
 const DAY = 86_400_000;
 
-async function insertMany(db: PGlite, table: string, rows: Row[]): Promise<void> {
+async function insertMany(db: SeedDatabase, table: string, rows: Row[]): Promise<void> {
   if (!rows.length) return;
   const cols = Object.keys(rows[0]);
   for (let i = 0; i < rows.length; i += 150) {
@@ -98,7 +101,7 @@ function toItems(rows: Row[]): EvidenceItem[] {
   return rows.map((e) => ({ id: e.id as number, type: e.type as EvidenceType, title: e.title as string, observed_at: e.observed_at as string, details: JSON.parse(e.details as string), skills: JSON.parse(e.skills as string) }));
 }
 
-export async function seed(db: PGlite): Promise<void> {
+export async function seed(db: SeedDatabase): Promise<void> {
   const now = new Date();
   const iso = (d: number) => new Date(now.getTime() + d * DAY).toISOString();
 

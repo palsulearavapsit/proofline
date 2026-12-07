@@ -8,15 +8,25 @@
 
 Requires Node 22+ (tested on Node 24).
 
+Start the app with Python; it installs dependencies with `npm ci` if they are missing:
+
+```powershell
+python run.py
+```
+
+Or run the npm commands directly:
+
 ```powershell
 npm install
 npm run dev
 ```
 
-Open http://localhost:3000 and pick a demo user. The database is **in-memory Postgres (PGlite)**, seeded fresh on every server start, so the demo is always reproducible. To keep data between restarts, set `PGLITE_DATA_DIR=./data` (keep it outside OneDrive-synced folders).
+Open http://localhost:3000 and pick a demo user. Local development uses **in-memory Postgres (PGlite)** and seeds reproducible demo data on startup. To persist local data between restarts, set `PGLITE_DATA_DIR=./data` (keep it outside OneDrive-synced folders).
+
+For Vercel, configure a Supabase Postgres **transaction-pooler** connection string as the server-only `DATABASE_URL` environment variable. The app creates its schema and demo seed on first connection; later restarts reuse the hosted database. Do not use a `NEXT_PUBLIC_` prefix for this secret.
 
 ```powershell
-npm test        # 56 tests: engines, RLS cross-tenant leak tests, audit chain, sandbox, credentials
+npm test        # 57 tests: engines, RLS cross-tenant leak tests, audit chain, sandbox, credentials
 npm run build   # production build
 ```
 
@@ -24,9 +34,10 @@ Optional environment variables (see `.env.example`):
 
 | Variable | Effect |
 |---|---|
+| `DATABASE_URL` | Supabase Postgres URL; required on Vercel (use a server-only Vercel environment variable) |
 | `GITHUB_TOKEN` | Raises the GitHub API limit for live repo import (works without it at 60 requests/hour) |
 | `ANTHROPIC_API_KEY` | Interview-question agent drafts with Claude instead of templates (drafts still need officer approval) |
-| `PGLITE_DATA_DIR` | Persist the database to disk |
+| `PGLITE_DATA_DIR` | Persist the local PGlite database to disk |
 
 ## Demo personas
 
@@ -97,7 +108,7 @@ Next.js 16 (App Router, Server Components + Server Actions)
  ├─ src/lib/services/*                                profile recompute, ingestion, metrics
  ├─ src/lib/db.ts      withTenant(): SET ROLE app_user + app.tenant_id per transaction
  ├─ src/lib/schema.ts  tables + RLS policies + append-only audit trigger
- └─ PGlite (Postgres 17 in WASM) · QuickJS (WASM code sandbox) · node:crypto (SHA-256, Ed25519)
+ └─ Supabase Postgres in production · PGlite (Postgres 17 in WASM) locally · QuickJS (WASM code sandbox) · node:crypto (SHA-256, Ed25519)
 ```
 
 Every tenant query runs inside `withTenant()`, which switches to a non-owner role and sets the tenant in a transaction-local setting. Postgres then filters every row, so a missing `WHERE` clause can't leak data. The university view queries each college inside its own scope and only aggregates.
