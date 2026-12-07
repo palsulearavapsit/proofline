@@ -13,7 +13,7 @@ const describe = (e: { title: string; type: string; details: Record<string, unkn
 
 export default async function Search({ searchParams }: { searchParams: Promise<{ skills?: string | string[]; branch?: string }> }) {
   const sp = await searchParams;
-  const want = [sp.skills ?? []].flat().filter((s) => SKILLS.some((k) => k.id === s)).slice(0, 6);
+  const want = [...new Set([sp.skills ?? []].flat().filter((s) => SKILLS.some((k) => k.id === s)))].slice(0, 6);
   const u = await requireRole("recruiter");
   const tid = u.tenant_id;
   const d = await withTenant(tid, async (tx) => {
@@ -22,13 +22,20 @@ export default async function Search({ searchParams }: { searchParams: Promise<{
     if (!want.length) return { access: "approved", hits: [] as Hit[] };
     // Only consenting students; only verified skills; gender/category never selected.
     const hits = await rows<Hit>(tx,
-      `select s.id, s.name, s.branch, s.cgpa,
+      `with qualified_students as (
+         select k.student_id
+         from student_skills k
+         where k.state = 'verified' and k.skill = any($1::text[])
+         group by k.student_id
+         having count(distinct k.skill) = cardinality($1::text[])
+       )
+       select s.id, s.name, s.branch, s.cgpa,
          (select json_agg(json_build_object('skill', k.skill, 'state', k.state, 'ev',
             (select json_agg(json_build_object('title', e.title, 'type', e.type, 'details', e.details)) from evidence e where e.id in (select jsonb_array_elements_text(k.evidence_ids)::int))))
           from student_skills k where k.student_id = s.id and k.state = 'verified') skills
        from students s
+       join qualified_students q on q.student_id = s.id
        where s.batch = 2027 and exists (select 1 from consents c where c.student_id = s.id and c.purpose = 'recruiter_visibility' and c.granted)
-         and (select count(*) from student_skills k where k.student_id = s.id and k.state = 'verified' and k.skill = any($1)) = cardinality($1::text[])
          ${sp.branch ? "and s.branch = $2" : ""}
        order by s.name limit 60`, sp.branch ? [want, sp.branch] : [want]);
     await audit(tx, tid, `recruiter:${u.id}`, "recruiter.search", "students", null, { skills: want, results: hits.length });
@@ -70,22 +77,35 @@ export default async function Search({ searchParams }: { searchParams: Promise<{
         {!want.length ? <Empty>Pick one or more skills to search.</Empty> : d.hits.length === 0 ? <Empty>No visible students are verified in all of: {want.map(skillName).join(", ")}. Try fewer skills.</Empty> : (
           <>
             <p className="text-sm text-ink-2">{d.hits.length} candidate(s) verified in {want.map(skillName).join(" + ")}</p>
-            {d.hits.map((h) => (
-              <Card key={h.id} className="border-t border-line py-5">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div><p className="font-display text-lg font-bold">{h.name}</p><p className="text-xs text-ink-2">{h.branch} · CGPA {h.cgpa} · {(h.skills ?? []).length} verified skills</p></div>
-                  <div className="flex flex-wrap gap-1">{(h.skills ?? []).filter((k) => !want.includes(k.skill)).map((k) => <Pill key={k.skill}>{skillName(k.skill)}</Pill>)}</div>
-                </div>
-                <ul className="mt-2 space-y-1 text-sm">
-                  {(h.skills ?? []).filter((k) => want.includes(k.skill)).map((k) => (
-                    <li key={k.skill} className="flex flex-wrap items-center gap-2">
-                      <Ladder state="verified" compact /><span className="font-medium">{skillName(k.skill)}</span>
-                      <span className="text-ink-2">Matched because: {(k.ev ?? []).map(describe).join("; ")}</span>
-                    </li>
-                  ))}
-                </ul>
-              </Card>
-            ))}
+            {d.hits.map((h) => {
+              const skills = h.skills ?? [];
+              const matchedSkills = skills.filter((k) => want.includes(k.skill));
+              const otherSkills = skills.filter((k) => !want.includes(k.skill));
+              return (
+                <Card key={h.id} className="border-t border-line py-5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div><p className="font-display text-lg font-bold">{h.name}</p><p className="text-xs text-ink-2">{h.branch} · CGPA {h.cgpa} · {skills.length} verified skills</p></div>
+                  </div>
+                  <div className="mt-3 rounded-md border border-verified/30 bg-emerald-50 px-3 py-2">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-verified">Matched verified skills</p>
+                    <ul className="mt-1 space-y-1 text-sm">
+                      {matchedSkills.map((k) => (
+                        <li key={k.skill} className="flex flex-wrap items-center gap-2">
+                          <Ladder state="verified" compact /><span className="font-semibold text-verified">{skillName(k.skill)}</span>
+                          <span className="text-ink-2">Matched because: {(k.ev ?? []).map(describe).join("; ")}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                  {otherSkills.length > 0 && (
+                    <div className="mt-3">
+                      <p className="text-xs font-semibold text-ink-2">Other verified skills:</p>
+                      <div className="mt-1 flex flex-wrap gap-1">{otherSkills.map((k) => <Pill key={k.skill}>{skillName(k.skill)}</Pill>)}</div>
+                    </div>
+                  )}
+                </Card>
+              );
+            })}
           </>
         )}
       </div>

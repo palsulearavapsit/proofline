@@ -55,6 +55,17 @@ create table if not exists evidence (
   source text not null, title text not null, url text, details jsonb not null default '{}'::jsonb,
   skills jsonb not null default '[]'::jsonb, observed_at timestamptz not null, created_at timestamptz not null default now()
 );
+select set_config('app.system', 'true', true);
+delete from evidence e
+using (
+  select student_id, lower(trim(title)) as normalized_title, min(id) as keep_id
+  from evidence
+  group by student_id, lower(trim(title))
+  having count(*) > 1
+) duplicates
+where e.student_id=duplicates.student_id
+  and lower(trim(e.title))=duplicates.normalized_title
+  and e.id<>duplicates.keep_id;
 create table if not exists repo_defense_runs (
   id text primary key, tenant_id text not null, student_id text not null references students(id) on delete cascade,
   skill text not null, evidence_id int not null references evidence(id) on delete cascade, challenge jsonb not null,

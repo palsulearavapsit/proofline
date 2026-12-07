@@ -34,6 +34,15 @@ async function insertEvidence(tx: Tx, tid: string, sid: string, e: NewEvidence |
     [tid, sid, e.type, e.source, e.title, e.url, JSON.stringify(e.details), JSON.stringify(e.skills), e.observed_at]);
 }
 
+async function hasActiveSubmission(tx: Tx, sid: string, title: string, url: string | null): Promise<boolean> {
+  const existing = await one<{ id: number }>(tx, `select id from evidence
+    where student_id=$1 and source='Submitted by student'
+      and coalesce(details->>'reviewStatus','pending') in ('pending','attested')
+      and (lower(trim(title))=lower(trim($2)) or ($3::text is not null and url=$3))
+    limit 1`, [sid, title, url]);
+  return Boolean(existing);
+}
+
 export async function claimSkill(form: FormData) {
   const { sid, tid, actor } = await me();
   const skill = String(form.get("skill"));
@@ -59,6 +68,9 @@ export async function addEvidence(form: FormData) {
   if (url && !/^https:\/\/[^\s]+$/.test(url)) back("/student/profile", "!Links must start with https://");
   const at = date && !isNaN(Date.parse(date)) && Date.parse(date) <= Date.now() ? new Date(date).toISOString() : new Date().toISOString();
   await withTenant(tid, async (tx) => {
+    if (await hasActiveSubmission(tx, sid, title, url || null)) {
+      back("/student/profile", "!A pending or attested submission already uses this title or URL");
+    }
     await insertEvidence(tx, tid, sid, { type, source: "Submitted by student", title, url: url || null, details: {}, skills: [{ skill, strength: 0.6 }], observed_at: at });
     await audit(tx, tid, actor, "evidence.submitted", "student", sid, { type, title, skill });
     await recompute(tx, tid, sid, "profiling-agent");
@@ -78,9 +90,13 @@ export async function submitNonRepoEvidence(form: FormData) {
   if (!skills.length || skills.some((skill) => !SKILL_BY_ID[skill]) || new Set(skills).size !== skills.length) back("/student", "!Choose at least one valid skill");
   if (/^https?:\/\//i.test(artifactReference) && !/^https:\/\/[^\s]+$/i.test(artifactReference)) back("/student", "!Artifact links must use https://");
   await withTenant(tid, async (tx) => {
+    const url = /^https:\/\/[^\s]+$/i.test(artifactReference) ? artifactReference : null;
+    if (await hasActiveSubmission(tx, sid, title, url)) {
+      back("/student", "!A pending or attested submission already uses this title or URL");
+    }
     await insertEvidence(tx, tid, sid, {
       type, source: "Submitted by student", title,
-      url: /^https:\/\/[^\s]+$/i.test(artifactReference) ? artifactReference : null,
+      url,
       details: { description, artifactReference, reviewStatus: "pending", submittedBy: sid },
       skills: skills.map((skill) => ({ skill, strength: 0.6 })),
       observed_at: new Date().toISOString(),

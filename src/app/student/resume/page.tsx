@@ -13,7 +13,15 @@ export default async function Resume() {
   const verified = skills.filter((k) => k.state === "verified");
   const linked = skills.filter((k) => k.state === "evidence_linked");
   const repos = ev.filter((e) => e.type === "repo").slice(0, 5);
-  const achievements = ev.filter((e) => ["leetcode", "certificate", "competition", "mentor_attestation"].includes(e.type));
+  const achievementTypes = ["leetcode", "certificate", "competition", "mentor_attestation"];
+  const seenAchievements = new Set<string>();
+  const achievements = ev.filter((e) => {
+    if (!achievementTypes.includes(e.type)) return false;
+    const key = `${e.type}:${e.title.trim().toLowerCase()}`;
+    if (seenAchievements.has(key)) return false;
+    seenAchievements.add(key);
+    return true;
+  });
 
   return (
     <div className="mx-auto max-w-3xl">

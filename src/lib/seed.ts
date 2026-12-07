@@ -96,7 +96,8 @@ export async function seedDemoPersonas(db: SeedDatabase): Promise<void> {
     for (const purpose of ["github_ingest", "leetcode_ingest", "recruiter_visibility", "analytics"]) {
       await db.query(
         `insert into consents (tenant_id, student_id, purpose, granted)
-         values ($1, $2, $3, $4) on conflict (student_id, purpose) do nothing`,
+         values ($1, $2, $3, $4) on conflict (student_id, purpose) do update
+         set granted=excluded.granted where consents.purpose='recruiter_visibility'`,
         ["nit", studentId, purpose, !minor || purpose === "analytics"],
       );
     }
@@ -498,7 +499,7 @@ export async function seed(db: SeedDatabase): Promise<void> {
     const consents: Row[] = [];
     for (const s of students) for (const purpose of ["github_ingest", "leetcode_ingest", "recruiter_visibility", "analytics"]) {
       const minor = s.batch === 2030;
-      consents.push({ tenant_id: t.id, student_id: s.id, purpose, granted: minor ? purpose === "analytics" : purpose === "recruiter_visibility" ? tr() < 0.92 : true, changed_at: iso(-int(tr, 30, 200)) });
+      consents.push({ tenant_id: t.id, student_id: s.id, purpose, granted: minor ? purpose === "analytics" : true, changed_at: iso(-int(tr, 30, 200)) });
     }
     await insertMany(db, "consents", consents);
 
