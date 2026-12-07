@@ -2,6 +2,7 @@ import "server-only";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { one, withSystem } from "./db";
+import { createSupabaseServerClient, isSupabaseAuthConfigured } from "./supabase/server";
 
 export type Role = "student" | "officer" | "dept_head" | "recruiter" | "uni_admin";
 
@@ -23,10 +24,21 @@ export const SESSION_COOKIE = "piq_session";
 
 export async function currentUser(): Promise<SessionUser | null> {
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  if (!token || !/^[a-f0-9]{64}$/.test(token)) return null;
+  if (process.env.NODE_ENV !== "production" && token && /^[a-f0-9]{64}$/.test(token)) {
+    const demoUser = await withSystem((tx) => one<SessionUser>(tx,
+      `select u.*, t.name as tenant_name from sessions s join users u on u.id = s.user_id
+       left join tenants t on t.id = u.tenant_id where s.token = $1 and s.created_at > now() - interval '12 hours'`, [token]));
+    if (demoUser) return demoUser;
+  }
+
+  if (!isSupabaseAuthConfigured()) return null;
+  const supabase = await createSupabaseServerClient();
+  const { data, error } = await supabase.auth.getClaims();
+  const authUserId = data?.claims?.sub;
+  if (error || typeof authUserId !== "string") return null;
   return (await withSystem((tx) => one<SessionUser>(tx,
-    `select u.*, t.name as tenant_name from sessions s join users u on u.id = s.user_id
-     left join tenants t on t.id = u.tenant_id where s.token = $1 and s.created_at > now() - interval '12 hours'`, [token]))) ?? null;
+    `select u.*, t.name as tenant_name from users u
+     left join tenants t on t.id = u.tenant_id where u.auth_user_id = $1`, [authUserId]))) ?? null;
 }
 
 export function homeFor(role: Role): string {

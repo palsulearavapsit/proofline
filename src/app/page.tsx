@@ -23,7 +23,8 @@ const SPECIMEN: { skill: string; state: SkillState; proof: string }[] = [
 
 export default async function Home({ searchParams }: { searchParams: Promise<{ msg?: string }> }) {
   const { msg } = await searchParams;
-  const personas = await withSystem((tx) => rows<Persona>(tx, "select u.id, u.name, u.role, u.title, t.name tenant from users u left join tenants t on t.id = u.tenant_id"));
+  const isProduction = process.env.NODE_ENV === "production";
+  const personas = isProduction ? [] : await withSystem((tx) => rows<Persona>(tx, "select u.id, u.name, u.role, u.title, t.name tenant from users u left join tenants t on t.id = u.tenant_id"));
   const groups = new Map<string, Persona[]>();
   for (const p of personas.sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role))) {
     const k = p.tenant ?? "Western State Technical University";
@@ -45,7 +46,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ m
           <p className="mt-5 max-w-md text-lg leading-relaxed text-ink-2">
             Placement profiles built from code, test scores and mentor sign-offs, with every eligibility decision on the record.
           </p>
-          <a href="#sign-in" className="btn btn-primary mt-8 min-h-11 px-5 text-[15px]">Try the demo</a>
+          <a href="#sign-in" className="btn btn-primary mt-8 min-h-11 px-5 text-[15px]">{isProduction ? "Sign in" : "Try the demo"}</a>
         </div>
 
         <figure className="rounded-xl bg-wash p-2" aria-label="Example skill profile">
@@ -75,10 +76,22 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ m
 
       <section id="sign-in" className="border-t border-line bg-wash" aria-labelledby="signin">
         <div className="mx-auto max-w-6xl px-6 py-14">
-          <h2 id="signin" className="font-display text-2xl font-bold">Sign in as a demo user</h2>
-          <p className="mt-1 text-sm text-ink-2">Each college is its own tenant. Try one user from each and neither can see the other&rsquo;s data.</p>
+          <h2 id="signin" className="font-display text-2xl font-bold">{isProduction ? "Sign in to Proofline" : "Sign in as a demo user"}</h2>
+          <p className="mt-1 text-sm text-ink-2">{isProduction ? "Use the account provided by your institution." : "Each college is its own tenant. Try one user from each and neither can see the other&rsquo;s data."}</p>
           <div className="mt-6"><Flash msg={msg} /></div>
-          <div className="grid gap-x-10 gap-y-10 md:grid-cols-3">
+          {isProduction ? (
+            <form action={login} className="mt-6 grid max-w-md gap-4">
+              <label className="grid gap-1 text-sm font-semibold">
+                Email
+                <input required autoComplete="username" type="email" name="email" className="min-h-11 rounded-md border border-line bg-white px-3 font-normal" />
+              </label>
+              <label className="grid gap-1 text-sm font-semibold">
+                Password
+                <input required autoComplete="current-password" type="password" name="password" className="min-h-11 rounded-md border border-line bg-white px-3 font-normal" />
+              </label>
+              <button className="btn btn-primary mt-2 min-h-11 px-5 text-[15px]">Sign in</button>
+            </form>
+          ) : <div className="grid gap-x-10 gap-y-10 md:grid-cols-3">
             {[...groups].map(([tenant, ps]) => (
               <div key={tenant}>
                 <h3 className="border-b border-ink pb-2 text-sm font-bold">{tenant}</h3>
@@ -98,7 +111,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ m
                 </ul>
               </div>
             ))}
-          </div>
+          </div>}
         </div>
       </section>
     </main>

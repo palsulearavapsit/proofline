@@ -19,7 +19,7 @@ create table tenants (
 create table users (
   id text primary key, tenant_id text references tenants(id), university_id text references universities(id),
   role text not null check (role in ('student','officer','dept_head','recruiter','uni_admin')),
-  name text not null, email text not null, title text, student_id text, company_id text, branch text
+  name text not null, email text not null, auth_user_id text, title text, student_id text, company_id text, branch text
 );
 create table sessions (token text primary key, user_id text not null references users(id), created_at timestamptz not null default now());
 create table market_jobs (

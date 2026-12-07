@@ -37,8 +37,10 @@ async function initializePGlite(db: PGlite): Promise<void> {
   if (!rows[0]?.t) {
     await db.exec(SCHEMA);
     await db.exec(rlsSql());
-    await seed(db);
+    if (process.env.NODE_ENV !== "production") await seed(db);
   }
+  await db.exec("alter table users add column if not exists auth_user_id text");
+  await db.exec("create unique index if not exists users_auth_user_id_unique on users(auth_user_id) where auth_user_id is not null");
 }
 
 async function initializePostgres(pool: Pool): Promise<void> {
@@ -49,8 +51,10 @@ async function initializePostgres(pool: Pool): Promise<void> {
     if (!rows[0]?.t) {
       await tx.query(SCHEMA);
       await tx.query(rlsSql());
-      await seed(tx);
+      if (process.env.NODE_ENV !== "production") await seed(tx);
     }
+    await tx.query("alter table users add column if not exists auth_user_id text");
+    await tx.query("create unique index if not exists users_auth_user_id_unique on users(auth_user_id) where auth_user_id is not null");
   });
 }
 

@@ -23,7 +23,19 @@ npm run dev
 
 Open http://localhost:3000 and pick a demo user. Local development uses **in-memory Postgres (PGlite)** and seeds reproducible demo data on startup. To persist local data between restarts, set `PGLITE_DATA_DIR=./data` (keep it outside OneDrive-synced folders).
 
-For Vercel, configure a Supabase Postgres **transaction-pooler** connection string as the server-only `DATABASE_URL` environment variable. The app creates its schema and demo seed on first connection; later restarts reuse the hosted database. Do not use a `NEXT_PUBLIC_` prefix for this secret.
+For Vercel, configure the Supabase Postgres **transaction-pooler** connection string as the server-only `DATABASE_URL`. Configure `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` for Supabase Auth. The app creates its schema on first connection but does not seed demo users or student records in production.
+
+Production sign-in uses Supabase Auth; public sign-up must remain disabled. An administrator creates/invites the account through Supabase Auth, then provisions its application role by linking the verified Supabase Auth user UUID to an existing `users` row using a trusted database session:
+
+```sql
+UPDATE users
+SET auth_user_id = '<verified-supabase-auth-user-uuid>'
+WHERE lower(email) = lower('<institutional-email>');
+```
+
+Confirm exactly one row was updated. The app derives roles from this database row, never from user-editable Auth metadata. Keep all database and Auth admin credentials server-side; never put service-role keys in browser code or chat. Until the production Supabase connection and an invited test account are configured, hosted Auth and role provisioning remain unverified.
+
+A fresh production database contains the schema only: there is no institution, tenant, student, company, or application-user provisioning UI yet. Load and review those records through a trusted administrative process before linking accounts; include the correct tenant and related `student_id`/`company_id` relationships where applicable.
 
 ```powershell
 npm test        # 57 tests: engines, RLS cross-tenant leak tests, audit chain, sandbox, credentials
@@ -35,6 +47,8 @@ Optional environment variables (see `.env.example`):
 | Variable | Effect |
 |---|---|
 | `DATABASE_URL` | Supabase Postgres URL; required on Vercel (use a server-only Vercel environment variable) |
+| `NEXT_PUBLIC_SUPABASE_URL` | Supabase project URL for server-side Auth |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Supabase publishable key for Auth; safe for browser exposure, unlike service-role keys |
 | `GITHUB_TOKEN` | Raises the GitHub API limit for live repo import (works without it at 60 requests/hour) |
 | `ANTHROPIC_API_KEY` | Interview-question agent drafts with Claude instead of templates (drafts still need officer approval) |
 | `PGLITE_DATA_DIR` | Persist the local PGlite database to disk |
@@ -115,7 +129,7 @@ Every tenant query runs inside `withTenant()`, which switches to a non-owner rol
 
 ## Honest limits (prototype)
 
-- **Sign-in** is a persona picker. Production would put college SSO (OIDC/SAML) in front of `login()`.
+- **Local sign-in** is a demo persona picker. Production uses Supabase Auth and maps verified Auth subjects to roles in the `users` table; account creation and role assignment require a trusted administrator. Live provider/database setup is not verified.
 - **Bulk email** is queued in an outbox, not delivered. Replies are recorded or pasted in; plug in an email provider and an inbound webhook.
 - **LeetCode's public GraphQL** sometimes blocks server requests; the error is shown, and seeded records cover the demo.
 - **Per-tenant encryption keys, rate limits and siloed storage** are modelled in tenant config, but only signing keys are implemented. Field-level encryption and rate limiting are next.
