@@ -48,6 +48,10 @@ const DAY = 86_400_000;
 
 /** Commit-history coherence: steady, self-authored history instead of a single bulk upload. No AI-detection scores are used. */
 export function repoIsCoherent(d: Record<string, unknown>, cfg: EngineConfig = DEFAULT_CONFIG): boolean {
+  const coherence = d.coherence;
+  if (coherence && typeof coherence === "object" && "coherent" in coherence) {
+    return (coherence as { coherent: boolean }).coherent === true;
+  }
   const commits = Number(d.commits ?? 0), days = Number(d.activeDays ?? 0), authored = Number(d.authoredPct ?? 0);
   return commits >= cfg.repoCoherence.minCommits && days >= cfg.repoCoherence.minActiveDays && authored >= cfg.repoCoherence.minAuthoredPct;
 }
@@ -98,17 +102,28 @@ export function computeSkills(
       continue;
     }
 
-    let freshVerify: Date | null = null, staleVerify: Date | null = null, linked = false, miss = 1;
+    let freshVerify: Date | null = null, freshExpiry: Date | null = null;
+    let staleVerify: Date | null = null, staleExpiry: Date | null = null, linked = false, miss = 1;
     for (const { e, strength } of items) {
       const at = new Date(e.observed_at);
       const ageDays = (now.getTime() - at.getTime()) / DAY;
       const recency = Math.max(0.5, 1 - (0.5 * ageDays) / cfg.expiryDays);
       const v = verifies(e, strength, cfg);
-      if (v.ok && ageDays <= cfg.expiryDays) {
-        if (!freshVerify || at > freshVerify) freshVerify = at;
+      const customExpiry = typeof e.details.expiresAt === "string" ? new Date(e.details.expiresAt) : null;
+      const expiresAt = customExpiry && !Number.isNaN(customExpiry.getTime())
+        ? customExpiry
+        : new Date(at.getTime() + cfg.expiryDays * DAY);
+      if (v.ok && now <= expiresAt) {
+        if (!freshVerify || at > freshVerify) {
+          freshVerify = at;
+          freshExpiry = expiresAt;
+        }
         miss *= 1 - TYPE_WEIGHT[e.type] * Math.min(1, strength + 0.2) * recency;
       } else if (v.ok) {
-        if (!staleVerify || at > staleVerify) staleVerify = at;
+        if (!staleVerify || at > staleVerify) {
+          staleVerify = at;
+          staleExpiry = expiresAt;
+        }
       } else {
         if (strength >= 0.4) linked = true;
         miss *= 1 - 0.5 * TYPE_WEIGHT[e.type] * strength * recency;
@@ -120,10 +135,10 @@ export function computeSkills(
     if (freshVerify) {
       state = "verified";
       verifiedAt = freshVerify.toISOString();
-      expiresAt = new Date(freshVerify.getTime() + cfg.expiryDays * DAY).toISOString();
+      expiresAt = freshExpiry!.toISOString();
     } else if (staleVerify) {
       state = "expired";
-      expiresAt = new Date(staleVerify.getTime() + cfg.expiryDays * DAY).toISOString();
+      expiresAt = staleExpiry!.toISOString();
       reasons.push("Refresh with new evidence to re-verify");
     } else state = linked ? "evidence_linked" : "observed";
 

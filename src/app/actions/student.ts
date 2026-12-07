@@ -1,4 +1,5 @@
 "use server";
+import { createHash, randomUUID } from "node:crypto";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { audit } from "@/lib/audit";
@@ -6,7 +7,10 @@ import { actorOf, requireRole } from "@/lib/auth";
 import { one, rows, withTenant, type Tx } from "@/lib/db";
 import { roleGap } from "@/lib/engine/gap";
 import { buildPath, type PathItem } from "@/lib/engine/learning";
-import { buildReport, CODING_BANK, pickAptitudeSet, pickCodingSet, scoreAnswer } from "@/lib/engine/mock";
+import { buildReport, CODING_BANK, pickAptitudeSet, pickMachineSet, scoreAnswer } from "@/lib/engine/mock";
+import { SQL_MACHINE_PROBLEMS } from "@/lib/engine/sql";
+import { gradeSqlSolution } from "@/lib/engine/sql-grader";
+import { createDefenseChallenge, defenseTransition } from "@/lib/engine/defense";
 import { evaluate } from "@/lib/engine/eligibility";
 import { runTests } from "@/lib/sandbox";
 import { ingestGithub, ingestLeetcode, type NewEvidence } from "@/lib/services/ingest";
@@ -59,6 +63,32 @@ export async function addEvidence(form: FormData) {
   back("/student/profile", `Added "${title}". It links to ${SKILL_BY_ID[skill].name}; a mentor sign-off or test score will verify it.`);
 }
 
+export async function submitNonRepoEvidence(form: FormData) {
+  const { sid, tid, actor } = await me();
+  const type = String(form.get("type"));
+  const title = String(form.get("title") ?? "").trim().slice(0, 140);
+  const description = String(form.get("description") ?? "").trim().slice(0, 3000);
+  const artifactReference = String(form.get("artifactReference") ?? "").trim().slice(0, 500);
+  const skills = form.getAll("skills").map(String);
+  if (!["certificate", "lab", "competition", "project"].includes(type)) back("/student", "!Choose a supported evidence type");
+  if (title.length < 3 || description.length < 10) back("/student", "!Add a title and a short description of the evidence");
+  if (!skills.length || skills.some((skill) => !SKILL_BY_ID[skill]) || new Set(skills).size !== skills.length) back("/student", "!Choose at least one valid skill");
+  if (/^https?:\/\//i.test(artifactReference) && !/^https:\/\/[^\s]+$/i.test(artifactReference)) back("/student", "!Artifact links must use https://");
+  await withTenant(tid, async (tx) => {
+    await insertEvidence(tx, tid, sid, {
+      type, source: "Submitted by student", title,
+      url: /^https:\/\/[^\s]+$/i.test(artifactReference) ? artifactReference : null,
+      details: { description, artifactReference, reviewStatus: "pending", submittedBy: sid },
+      skills: skills.map((skill) => ({ skill, strength: 0.6 })),
+      observed_at: new Date().toISOString(),
+    });
+    await audit(tx, tid, actor, "evidence.submitted", "student", sid, { type, title, skills, reviewStatus: "pending" });
+    await recompute(tx, tid, sid, "profiling-agent");
+  });
+  revalidatePath("/student");
+  back("/student", `Submitted "${title}" for faculty or mentor attestation.`);
+}
+
 async function guardIngest(tx: Tx, sid: string, purpose: string): Promise<string | null> {
   const s = await getStudent(tx, sid);
   if (s && isMinor(s.dob) && !s.parental_consent) return "You're under 18, so a parent or guardian must consent before we read your accounts. Ask your T&P office to record it.";
@@ -71,16 +101,116 @@ export async function linkGithub(form: FormData) {
   const username = String(form.get("username") ?? "").trim();
   const blocked = await withTenant(tid, (tx) => guardIngest(tx, sid, "github_ingest"));
   if (blocked) back("/student/profile", `!${blocked}`);
+  const student = await withTenant(tid, (tx) => getStudent(tx, sid));
+  if (!student) throw new Error("Student not found");
   let ev: NewEvidence[] = [];
-  try { ev = await ingestGithub(username); } catch (e) { back("/student/profile", `!${errMsg(e)}`); }
+  try { ev = await ingestGithub(username, student.email); } catch (e) { back("/student/profile", `!${errMsg(e)}`); }
   const res = await withTenant(tid, async (tx) => {
     await tx.query("update students set github=$2 where id=$1", [sid, username]);
+    await tx.query(
+      `delete from evidence where student_id=$1 and source='Live repo defense'
+       and details->>'defenseRunId' in (
+         select r.id from repo_defense_runs r
+         join evidence source_evidence on source_evidence.id=r.evidence_id
+         where r.student_id=$1 and source_evidence.source='GitHub'
+       )`,
+      [sid],
+    );
     await tx.query("delete from evidence where student_id=$1 and source='GitHub'", [sid]);
     for (const e of ev) await insertEvidence(tx, tid, sid, e);
     await audit(tx, tid, "ingestion-agent", "evidence.ingested", "student", sid, { source: "GitHub", username, repos: ev.length, scope: "public, read-only", by: actor });
     return recompute(tx, tid, sid, "profiling-agent");
   });
   back("/student/profile", `Read ${ev.length} public repos from GitHub (read-only). ${res.changed} skill state(s) changed.`);
+}
+
+export interface DefenseChallenge {
+  id: string;
+  skill: string;
+  title: string;
+  prompt: string;
+  starter: string;
+  sourceSnippet: string;
+  sourcePath: string;
+  expiresAt: string;
+}
+
+export async function startRepoDefense(skill: string, evidenceId: number): Promise<DefenseChallenge> {
+  const { sid, tid } = await me();
+  return withTenant(tid, async (tx) => {
+    const skillRow = await one<{ state: string; evidence_ids: number[] }>(
+      tx, "select state, evidence_ids from student_skills where student_id=$1 and skill=$2", [sid, skill],
+    );
+    if (!skillRow || !skillRow.evidence_ids.includes(evidenceId)) throw new Error("This repository is not linked to that skill.");
+    const evidence = await one<{ id: number; title: string; details: Record<string, unknown>; skills: { skill: string }[] }>(
+      tx, "select id, title, details, skills from evidence where id=$1 and student_id=$2 and source='GitHub' and type='repo'",
+      [evidenceId, sid],
+    );
+    if (!evidence || !evidence.skills.some((item) => item.skill === skill)) throw new Error("GitHub repository evidence not found.");
+    const coherence = evidence.details.coherence as { coherent?: boolean; singleCommitDump?: boolean; zeroHistoryFork?: boolean } | undefined;
+    const flagged = skillRow.state !== "verified" &&
+      (coherence?.coherent === false || coherence?.singleCommitDump === true || coherence?.zeroHistoryFork === true);
+    if (skillRow.state !== "evidence_linked" && !flagged) throw new Error("Live repo defense is available for evidence-linked or flagged skills.");
+
+    const id = randomUUID();
+    const startedAt = new Date();
+    const expiresAt = new Date(startedAt.getTime() + 2 * 60_000);
+    const challenge = createDefenseChallenge(evidence.details, skill);
+    await tx.query(
+      "insert into repo_defense_runs (id, tenant_id, student_id, skill, evidence_id, challenge, status, started_at, expires_at) values ($1,$2,$3,$4,$5,$6,'pending',$7,$8)",
+      [id, tid, sid, skill, evidenceId, JSON.stringify(challenge), startedAt.toISOString(), expiresAt.toISOString()],
+    );
+    return {
+      id, skill, title: challenge.title, prompt: challenge.prompt, starter: challenge.starter,
+      sourceSnippet: challenge.sourceSnippet, sourcePath: challenge.sourcePath, expiresAt: expiresAt.toISOString(),
+    };
+  });
+}
+
+export async function submitRepoDefense(runId: string, code: string): Promise<{ status: "passed" | "failed" | "expired"; passed: number; total: number; error?: string }> {
+  const { sid, tid, actor } = await me();
+  if (!/^[\da-f-]{36}$/i.test(runId)) throw new Error("Invalid defense run.");
+  const run = await withTenant(tid, (tx) => one<{
+    id: string; skill: string; evidence_id: number; status: string; challenge: {
+      tests: { input: unknown[]; expected: unknown }[];
+    }; expires_at: string | Date;
+  }>(tx, "select id, skill, evidence_id, status, challenge, expires_at from repo_defense_runs where id=$1 and student_id=$2", [runId, sid]));
+  if (!run) throw new Error("Defense run not found.");
+  if (run.status !== "pending") throw new Error("This defense run has already been submitted.");
+  if (new Date(run.expires_at).getTime() <= Date.now()) {
+    await withTenant(tid, (tx) => tx.query("update repo_defense_runs set status='expired' where id=$1 and student_id=$2 and status='pending'", [runId, sid]));
+    return { status: "expired", passed: 0, total: run.challenge.tests.length, error: "The two-minute challenge window has ended." };
+  }
+
+  const result = await runTests(code, run.challenge.tests);
+  const transition = defenseTransition(result.passed, result.total);
+  const codeHash = createHash("sha256").update(code).digest("hex");
+  const completed = await withTenant(tid, async (tx) => {
+    const updated = await one<{ id: string }>(
+      tx,
+      `update repo_defense_runs set status=$3, completed_at=now(), passed=$4, total=$5, code_hash=$6
+       where id=$1 and student_id=$2 and status='pending' and expires_at > now() returning id`,
+      [runId, sid, transition.status, result.passed, result.total, codeHash],
+    );
+    if (!updated) throw new Error("This challenge expired or was already submitted.");
+    if (transition.status === "passed") {
+      await insertEvidence(tx, tid, sid, {
+        type: "assessment", source: "Live repo defense", title: `Live repo defense: ${run.skill}`, url: null,
+        details: { scorePct: 100, defenseRunId: runId, expiresAt: transition.expiresAt },
+        skills: [{ skill: run.skill, strength: 1 }],
+        observed_at: transition.verifiedAt!,
+      });
+      await recompute(tx, tid, sid, "profiling-agent");
+    }
+    await audit(
+      tx, tid, actor, `repo_defense.${transition.status}`, "repo_defense_run", runId,
+      { skill: run.skill, evidenceId: run.evidence_id, passed: result.passed, total: result.total, codeHash },
+    );
+    return { status: transition.status, passed: result.passed, total: result.total, error: result.error };
+  });
+  revalidatePath("/student");
+  revalidatePath("/student/profile");
+  return completed;
 }
 
 export async function linkLeetcode(form: FormData) {
@@ -110,10 +240,19 @@ export async function setConsent(form: FormData) {
     await tx.query("insert into consents (tenant_id, student_id, purpose, granted, changed_at) values ($1,$2,$3,$4,now()) on conflict (student_id, purpose) do update set granted=$4, changed_at=now()", [tid, sid, purpose, granted]);
     if (!granted && (purpose === "github_ingest" || purpose === "leetcode_ingest")) {
       // Purpose limitation: withdrawing consent deletes the data collected under it.
+      if (purpose === "github_ingest") {
+        const defenses = await rows<{ id: number }>(
+          tx,
+          `delete from evidence where student_id=$1 and source='Live repo defense'
+           and details->>'defenseRunId' in (select id from repo_defense_runs where student_id=$1) returning id`,
+          [sid],
+        );
+        deleted += defenses.length;
+      }
       const r = await rows<{ id: number }>(tx, purpose === "github_ingest"
         ? "delete from evidence where student_id=$1 and source like 'GitHub%' returning id"
         : "delete from evidence where student_id=$1 and type='leetcode' returning id", [sid]);
-      deleted = r.length;
+      deleted += r.length;
       if (purpose === "github_ingest") await tx.query("update students set github=null where id=$1", [sid]);
       await recompute(tx, tid, sid, "profiling-agent");
     }
@@ -155,7 +294,7 @@ export async function startMock(form: FormData) {
     if (bank.length < 30) throw new Error("Question bank has fewer than 30 active aptitude questions");
     const seed = `${sid}-${n + 1}-${Date.now()}`;
     const apt = pickAptitudeSet(bank, seed).map((q) => q.id);
-    const coding = pickCodingSet(seed);
+    const coding = pickMachineSet(seed);
     const qs = await rows<{ id: number }>(tx, "select id from interview_questions where role=$1 and status='approved' order by random() limit 5", [role]);
     const r = await one<{ id: number }>(tx, "insert into mock_attempts (tenant_id, student_id, role, stage, aptitude, coding, interview) values ($1,$2,$3,'aptitude',$4,$5,$6) returning id",
       [tid, sid, role, JSON.stringify({ ids: apt }), JSON.stringify({ problems: coding }), JSON.stringify({ ids: qs.map((q) => q.id) })]);
@@ -191,15 +330,29 @@ export async function submitCoding(form: FormData) {
   const id = Number(form.get("attempt"));
   const a = await withTenant(tid, (tx) => attemptFor(tx, sid, id));
   if (a.stage !== "coding") redirect(`/student/mock/${id}`);
-  const problems = a.coding.problems as number[];
-  const results: { title: string; topic: string; passed: number; total: number; error?: string; code: string }[] = [];
-  for (const [i, pi] of problems.entries()) {
-    const p = CODING_BANK[pi];
+  const rawProblems = a.coding.problems as (number | { language?: string; problemIndex?: number })[];
+  const problems = rawProblems.map((ref) => typeof ref === "number"
+    ? { language: "javascript", problemIndex: ref }
+    : { language: ref.language ?? "javascript", problemIndex: ref.problemIndex ?? 0 });
+  const results: { title: string; topic: string; language: string; passed: number; total: number; error?: string; code: string }[] = [];
+  for (const [i, ref] of problems.entries()) {
     const code = String(form.get(`code${i}`) ?? "");
-    const run = await runTests(code, p.tests);
-    results.push({ title: p.title, topic: p.topic, passed: run.passed, total: run.total, error: run.error, code: code.slice(0, 20_000) });
+    if (ref.language === "sql") {
+      const problem = SQL_MACHINE_PROBLEMS[ref.problemIndex];
+      if (!problem) throw new Error("SQL machine-test problem not found");
+      const run = await gradeSqlSolution(problem.id, code);
+      results.push({ title: problem.title, topic: "sql", language: "sql", passed: run.passed, total: run.total, error: run.error, code: code.slice(0, 20_000) });
+    } else {
+      const p = CODING_BANK[ref.problemIndex];
+      if (!p) throw new Error("JavaScript machine-test problem not found");
+      const run = await runTests(code, p.tests);
+      results.push({ title: p.title, topic: "dsa", language: "javascript", passed: run.passed, total: run.total, error: run.error, code: code.slice(0, 20_000) });
+    }
   }
-  await withTenant(tid, (tx) => tx.query("update mock_attempts set stage='interview', coding=$2 where id=$1", [id, JSON.stringify({ problems, results })]));
+  await withTenant(tid, async (tx) => {
+    const updated = await one(tx, "update mock_attempts set stage='interview', coding=$2 where id=$1 and student_id=$3 and stage='coding' returning id", [id, JSON.stringify({ problems, results }), sid]);
+    if (!updated) throw new Error("This machine-test round was already submitted.");
+  });
   redirect(`/student/mock/${id}`);
 }
 
@@ -223,9 +376,18 @@ export async function submitInterview(form: FormData) {
     const role = ROLE_BY_ID[a.role];
     const pct = (s: number, m: number) => Math.round((s / Math.max(1, m)) * 100);
     const aptPct = pct(report.rounds[0].score, 30), codePct = pct(report.rounds[1].score, 20);
+    const javascript = coding.filter((result) => result.topic !== "sql");
+    const jsPct = pct(javascript.reduce((sum, result) => sum + result.passed, 0), javascript.reduce((sum, result) => sum + result.total, 0));
     const ev = [
       { title: `Mock drive aptitude (${role.name})`, skills: [{ skill: "aptitude", strength: 0.8 }], scorePct: aptPct },
-      { title: `Mock drive machine test (${role.name})`, skills: [{ skill: "dsa", strength: 0.8 }, { skill: "javascript", strength: 0.5 }], scorePct: codePct },
+      { title: `Mock drive machine test (${role.name})`, skills: [{ skill: "dsa", strength: 0.8 }, { skill: "javascript", strength: 0.5 }], scorePct: javascript.length ? jsPct : codePct },
+      ...(() => {
+        const sql = coding.filter((result) => result.topic === "sql");
+        if (!sql.length) return [];
+        const passed = sql.reduce((sum, result) => sum + result.passed, 0);
+        const total = sql.reduce((sum, result) => sum + result.total, 0);
+        return [{ title: `Mock drive SQL machine test (${role.name})`, skills: [{ skill: "sql", strength: 0.9 }], scorePct: pct(passed, total) }];
+      })(),
       ...[...new Set(answers.map((x) => x.topic))].map((topic) => {
         const xs = answers.filter((x) => x.topic === topic);
         return { title: `Mock interview: ${SKILL_BY_ID[topic]?.name ?? topic}`, skills: [{ skill: topic, strength: 0.7 }], scorePct: pct(xs.reduce((s, x) => s + x.score, 0), xs.length * 4) };

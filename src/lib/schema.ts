@@ -4,7 +4,7 @@
 
 export const TENANT_TABLES = [
   "students", "consents", "evidence", "student_skills", "companies", "job_descriptions", "drives",
-  "drive_events", "rule_sets", "eligibility_decisions", "appeals", "applications", "agent_actions",
+  "drive_events", "rule_sets", "eligibility_decisions", "appeals", "applications", "agent_actions", "repo_defense_runs",
   "audit_log", "questions", "interview_questions", "mock_attempts", "learning_paths", "mail_templates",
   "mail_outbox", "interventions", "risk_flags", "recruiter_access", "data_requests",
 ] as const;
@@ -45,6 +45,13 @@ create table evidence (
   source text not null, title text not null, url text, details jsonb not null default '{}'::jsonb,
   skills jsonb not null default '[]'::jsonb, observed_at timestamptz not null, created_at timestamptz not null default now()
 );
+create table repo_defense_runs (
+  id text primary key, tenant_id text not null, student_id text not null references students(id) on delete cascade,
+  skill text not null, evidence_id int not null references evidence(id) on delete cascade, challenge jsonb not null,
+  status text not null check (status in ('pending','passed','failed','expired')),
+  started_at timestamptz not null default now(), expires_at timestamptz not null, completed_at timestamptz,
+  passed int, total int, code_hash text
+);
 create table student_skills (
   tenant_id text not null, student_id text not null references students(id) on delete cascade, skill text not null,
   state text not null, confidence int not null, evidence_ids jsonb not null, reasons jsonb not null,
@@ -66,7 +73,8 @@ create table rule_sets (
 create table drives (
   id serial primary key, tenant_id text not null, company_id text not null, title text not null, role text not null,
   ctc numeric not null, status text not null default 'scheduled', rule_set_id int references rule_sets(id),
-  jd_skills jsonb not null default '[]'::jsonb, batch int not null, created_at timestamptz not null default now()
+  jd_skills jsonb not null default '[]'::jsonb, batch int not null, student_capacity int,
+  round_structure jsonb not null default '[]'::jsonb, created_at timestamptz not null default now()
 );
 create table drive_events (
   id serial primary key, tenant_id text not null, drive_id int not null references drives(id) on delete cascade,

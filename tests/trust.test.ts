@@ -6,6 +6,9 @@ import { seed } from "@/lib/seed";
 import { audit, verifyChain, type ChainRow } from "@/lib/audit";
 import { signCredential, verifyCredential } from "@/lib/credentials";
 import { runTests } from "@/lib/sandbox";
+import { createDefenseChallenge, defenseTransition } from "@/lib/engine/defense";
+import { gradeSqlSolution } from "@/lib/engine/sql-grader";
+import { SQL_MACHINE_PROBLEMS } from "@/lib/engine/sql";
 
 let db: PGlite;
 
@@ -97,8 +100,49 @@ describe("code sandbox", () => {
     expect(await runTests("function solve(a,b){return a+b}", tests)).toMatchObject({ passed: 2, total: 2 });
     expect(await runTests("function solve(a,b){return a===1?3:0}", tests)).toMatchObject({ passed: 1 });
   });
+
+  describe("isolated SQL machine-test grader", () => {
+    const solution = `SELECT c.name AS company,
+      COUNT(DISTINCT a.id) AS applications,
+      COALESCE(SUM(CASE WHEN o.status = 'accepted' THEN o.amount ELSE 0 END), 0) AS accepted_amount
+      FROM companies c
+      LEFT JOIN drives d ON d.company_id = c.id
+      LEFT JOIN applications a ON a.drive_id = d.id
+      LEFT JOIN offers o ON o.application_id = a.id
+      GROUP BY c.id, c.name
+      ORDER BY c.name`;
+
+    test("grades joins and aggregations against three hidden datasets", async () => {
+      const result = await gradeSqlSolution(SQL_MACHINE_PROBLEMS[0].id, solution);
+      expect(result).toEqual({ passed: 3, total: 3 });
+      const starter = await gradeSqlSolution(SQL_MACHINE_PROBLEMS[0].id, SQL_MACHINE_PROBLEMS[0].starter);
+      expect(starter.passed).toBeLessThan(starter.total);
+    });
+
+    test("blocks mutation in the grading database and leaves application data unchanged", async () => {
+      const before = await db.query<{ n: number }>("select count(*) n from students");
+      const result = await gradeSqlSolution(
+        SQL_MACHINE_PROBLEMS[0].id,
+        "WITH removed AS (DELETE FROM companies RETURNING id) SELECT count(*) AS n FROM removed",
+      );
+      const after = await db.query<{ n: number }>("select count(*) n from students");
+      expect(result.passed).toBe(0);
+      expect(result.error).toMatch(/hidden evaluation dataset/);
+      expect(after.rows[0].n).toBe(before.rows[0].n);
+    });
+  });
   test("kills infinite loops and has no Node access", async () => {
     expect((await runTests("function solve(){ while(true){} }", tests)).error).toMatch(/Timed out/);
     expect(await runTests("function solve(){ return typeof process + typeof require }", [{ input: [], expected: "undefinedundefined" }])).toMatchObject({ passed: 1 });
+  });
+
+  test("live repo defense runs its assertions in QuickJS and only all-pass results verify", async () => {
+    const challenge = createDefenseChallenge({ sourceSnippet: "function fromRepo() { return true; }", sourcePath: "src/example.js" }, "JavaScript");
+    const good = await runTests("function solve(nums){return nums.filter(n=>n%2===0).reduce((a,n)=>a+n,0)}", challenge.tests);
+    const failed = await runTests("function solve(nums){return nums[0] || 0}", challenge.tests);
+    expect(challenge.sourcePath).toBe("src/example.js");
+    expect(defenseTransition(good.passed, good.total).status).toBe("passed");
+    expect(defenseTransition(failed.passed, failed.total).status).toBe("failed");
+    expect(createDefenseChallenge({}, "Python").sourcePath).toMatch(/deterministic fixture/);
   });
 });

@@ -3,14 +3,16 @@ import { notFound } from "next/navigation";
 import { requireRole } from "@/lib/auth";
 import { one, rows, withTenant } from "@/lib/db";
 import { CODING_BANK, type MockReport } from "@/lib/engine/mock";
+import { SQL_MACHINE_PROBLEMS, type MachineTestRef } from "@/lib/engine/sql";
 import { submitAptitude, submitCoding, submitInterview } from "@/app/actions/student";
 import { ROLE_BY_ID, skillName } from "@/lib/taxonomy";
 import { Card, PageHeader, Pill } from "@/components/ui";
+import { SqlMachineEditor } from "@/components/SqlMachineEditor";
 
 interface Attempt {
   id: number; role: string; stage: string; report: MockReport | null;
   aptitude: { ids: number[]; graded?: { id: number; topic: string; chosen: string; correct: boolean }[] };
-  coding: { problems: number[]; results?: { title: string; passed: number; total: number; error?: string }[] };
+  coding: { problems: (number | MachineTestRef)[]; results?: { title: string; topic?: string; passed: number; total: number; error?: string }[] };
   interview: { ids: number[]; answers?: { id: number; prompt: string; topic: string; score: number; hit: string[]; missed: string[] }[] };
 }
 
@@ -64,11 +66,27 @@ export default async function AttemptPage({ params }: { params: Promise<{ id: st
       {a.stage === "coding" && (
         <form action={submitCoding} className="space-y-4">
           <input type="hidden" name="attempt" value={a.id} />
-          <p className="text-sm text-ink-2">Write JavaScript. Each problem has 5 hidden tests; marks = 10 × tests passed / 5. Your code runs in an isolated WebAssembly sandbox with a 1.5s limit.</p>
-          {a.coding.problems.map((pi, i) => {
-            const p = CODING_BANK[pi];
+          <p className="text-sm text-ink-2">Complete the JavaScript and SQL tasks. Each is worth 10 marks. JavaScript runs in an isolated WebAssembly sandbox; SQL runs against isolated in-memory datasets.</p>
+          {a.coding.problems.map((rawRef, i) => {
+            const ref = typeof rawRef === "number" ? { language: "javascript" as const, problemIndex: rawRef } : rawRef;
+            if (ref.language === "sql") {
+              const p = SQL_MACHINE_PROBLEMS[ref.problemIndex];
+              if (!p) return null;
+              return (
+                <Card key={`sql-${p.id}`} eyebrow={`Problem ${i + 1} · SQL · 10 marks`} title={p.title}>
+                  <p className="text-sm">{p.prompt}</p>
+                  <details className="mt-2 text-xs text-ink-2">
+                    <summary className="cursor-pointer">Sample database tables and rows</summary>
+                    <pre className="mt-2 overflow-auto rounded bg-wash p-2 font-mono">{`${p.schemaSql}\n${p.sampleDataSql}`}</pre>
+                  </details>
+                  <SqlMachineEditor problem={p} index={i} />
+                </Card>
+              );
+            }
+            const p = CODING_BANK[ref.problemIndex];
+            if (!p) return null;
             return (
-              <Card key={pi} eyebrow={`Problem ${i + 1} · ${p.topic} · ${p.difficulty} · 10 marks`} title={p.title}>
+              <Card key={`js-${ref.problemIndex}`} eyebrow={`Problem ${i + 1} · JavaScript · ${p.topic} · ${p.difficulty} · 10 marks`} title={p.title}>
                 <p className="text-sm">{p.prompt}</p>
                 <p className="mt-1 font-mono text-xs text-ink-2">Example: solve({p.tests[0].input.map((x) => JSON.stringify(x)).join(", ")}) → {JSON.stringify(p.tests[0].expected)}</p>
                 <label className="sr-only" htmlFor={`code${i}`}>Code for {p.title}</label>
@@ -76,7 +94,7 @@ export default async function AttemptPage({ params }: { params: Promise<{ id: st
               </Card>
             );
           })}
-          <button className="btn btn-primary">Run tests and submit</button>
+          <button className="btn btn-primary">Submit machine test</button>
         </form>
       )}
 

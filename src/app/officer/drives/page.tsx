@@ -4,6 +4,7 @@ import { rows, withTenant } from "@/lib/db";
 import { createDrive } from "@/app/actions/officer";
 import { ROLES } from "@/lib/taxonomy";
 import { Card, Flash, PageHeader, Pill, fmtDate, Field } from "@/components/ui";
+import { CompanyReplyIngest } from "@/components/CompanyReplyIngest";
 
 interface Ev { id: number; drive_id: number; kind: string; starts_at: string; ends_at: string; venue: string; company: string; title: string; status: string; upcoming: boolean }
 
@@ -31,7 +32,8 @@ export default async function Drives({ searchParams }: { searchParams: Promise<{
 
   return (
     <>
-      <PageHeader eyebrow="One calendar, one workflow" title="Drives & calendar">
+      <PageHeader eyebrow="One calendar, one workflow" title="Drives & calendar"
+        actions={u.role === "officer" ? <CompanyReplyIngest companies={d.companies} /> : undefined}>
         Every new event is checked against every other one, so no two drives can clash.
       </PageHeader>
       <Flash msg={msg} />

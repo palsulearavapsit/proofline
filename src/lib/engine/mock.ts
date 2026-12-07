@@ -1,5 +1,6 @@
 import { int, pick, rng, shuffle } from "../rand";
 import { skillName } from "../taxonomy";
+import type { MachineTestRef } from "./sql";
 
 // ---------- Aptitude: parametric generators, so the bank is large and every student's 30-question set differs ----------
 export interface AptQ {
@@ -100,6 +101,15 @@ export function pickCodingSet(seed: string): number[] {
   return [pick(r, easy)[1], pick(r, med)[1]];
 }
 
+export function pickMachineSet(seed: string): MachineTestRef[] {
+  const r = rng(`${seed}:machine`);
+  const javascript = pickCodingSet(seed);
+  return [
+    { language: "javascript", problemIndex: pick(r, javascript) },
+    { language: "sql", problemIndex: 0 },
+  ];
+}
+
 // ---------- Interview: role questions scored against a concept rubric ----------
 export interface InterviewTemplate {
   topic: string;
@@ -173,8 +183,20 @@ export function buildReport(input: {
   const weakApt = [...byTopic].filter(([, v]) => v.n >= 2 && v.c / v.n < 0.5).map(([k, v]) => `${k} (${v.c}/${v.n})`);
   if (aScore < 18 || weakApt.length) weak.push({ skill: "aptitude", label: "Aptitude", why: `Aptitude ${aScore}/30.${weakApt.length ? ` Lost most marks in ${weakApt.join(", ")}.` : ""}` });
 
-  const lost = input.coding.filter((c) => c.passed < c.total);
-  if (cScore < 14) weak.push({ skill: "dsa", label: "Problem solving", why: `Machine test ${cScore}/20. ${lost.map((c) => `"${c.title}" passed ${c.passed}/${c.total} tests`).join("; ")}.` });
+  const javascriptRuns = input.coding.filter((result) => result.topic !== "sql");
+  const javascriptScore = javascriptRuns.reduce((sum, result) => sum + Math.round((10 * result.passed) / Math.max(1, result.total)), 0);
+  const lost = javascriptRuns.filter((c) => c.passed < c.total);
+  if (javascriptRuns.length && javascriptScore < javascriptRuns.length * 7) {
+    weak.push({ skill: "dsa", label: "Problem solving", why: `JavaScript machine test ${javascriptScore}/${javascriptRuns.length * 10}. ${lost.map((c) => `"${c.title}" passed ${c.passed}/${c.total} tests`).join("; ")}.` });
+  }
+  const sqlRuns = input.coding.filter((result) => result.topic === "sql");
+  if (sqlRuns.length) {
+    const passed = sqlRuns.reduce((sum, result) => sum + result.passed, 0);
+    const total = sqlRuns.reduce((sum, result) => sum + result.total, 0);
+    if (passed / Math.max(1, total) < 0.6) {
+      weak.push({ skill: "sql", label: "SQL", why: `SQL machine test passed ${passed}/${total} hidden datasets. Review joins, aggregation and edge cases.` });
+    }
+  }
 
   const byITopic = new Map<string, { s: number; m: number; missed: string[] }>();
   for (const q of input.interview) {

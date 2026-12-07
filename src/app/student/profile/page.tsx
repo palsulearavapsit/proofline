@@ -5,6 +5,7 @@ import { addEvidence, claimSkill, linkGithub, linkLeetcode } from "@/app/actions
 import { consentOf, getEvidence, getSkills, getStudent, isMinor } from "@/lib/services/profile";
 import { SKILLS, skillName } from "@/lib/taxonomy";
 import { Card, Field, Flash, Ladder, PageHeader, Pill, Why, fmtDate } from "@/components/ui";
+import { RepoDefenseChallenge } from "@/components/RepoDefenseChallenge";
 
 const TYPE_LABEL: Record<string, string> = { repo: "Repository", leetcode: "Coding record", assessment: "Assessment", mentor_attestation: "Mentor sign-off", certificate: "Certificate", project: "Project", lab: "Lab work", competition: "Competition" };
 
@@ -43,6 +44,23 @@ export default async function Profile({ searchParams }: { searchParams: Promise<
                         <span key={e!.id} title={e!.source}>
                           {i > 0 && <span className="text-claimed"> · </span>}
                           <span className="text-ink-2">{TYPE_LABEL[e!.type]}</span> {e!.url ? <a className="underline decoration-line underline-offset-2 hover:decoration-ink" href={e!.url} target="_blank" rel="noreferrer">{e!.title}</a> : e!.title}
+                          {e!.type === "repo" && e!.source === "GitHub" && (() => {
+                            const signal = e!.details.coherence as {
+                              commitCount?: number; cadence?: string; authorVerified?: boolean; coherent?: boolean;
+                              singleCommitDump?: boolean; zeroHistoryFork?: boolean; historyTruncated?: boolean;
+                            } | undefined;
+                            const flagged = k.state !== "verified" &&
+                              (signal?.coherent === false || signal?.singleCommitDump === true || signal?.zeroHistoryFork === true);
+                            const canDefend = k.state === "evidence_linked" || flagged;
+                            return (
+                              <span className="ml-1.5 inline-flex flex-wrap items-center gap-1">
+                                {signal?.cadence === "incremental" && <Pill tone="good">{signal.historyTruncated ? `${signal.commitCount ?? 0}+` : signal.commitCount ?? 0} Incremental Commits</Pill>}
+                                {signal?.authorVerified && <Pill tone="good">Author Verified</Pill>}
+                                {flagged && <Pill tone="warn">Defense Challenge Required</Pill>}
+                                {canDefend && <span className="block"><RepoDefenseChallenge skill={k.skill} evidenceId={e!.id} /></span>}
+                              </span>
+                            );
+                          })()}
                         </span>
                       ))}
                     </p>
@@ -69,7 +87,7 @@ export default async function Profile({ searchParams }: { searchParams: Promise<
               <button className="btn shrink-0" disabled={!d.lc || minorBlocked}>Sync LeetCode</button>
             </form>
             <p className="mt-2 text-xs text-ink-2">
-              We read public repos, languages and your commit history only, with no write access. {!d.gh || !d.lc ? <Link className="text-accent underline" href="/student/privacy">Turn sources on in Privacy &amp; consent.</Link> : "Withdraw anytime in Privacy & consent; the data is deleted."}
+              GitHub sync reads public repos, languages, commit author matches, cadence and changed-file summaries; it may keep a short code excerpt for a live challenge. We have no write access. {!d.gh || !d.lc ? <Link className="text-accent underline" href="/student/privacy">Turn sources on in Privacy &amp; consent.</Link> : "Withdraw anytime in Privacy & consent; the data is deleted."}
             </p>
             <div className="mt-3 flex flex-wrap gap-1.5">
               <Pill tone={d.gh ? "good" : "neutral"}>GitHub {d.gh ? "allowed" : "off"}</Pill>

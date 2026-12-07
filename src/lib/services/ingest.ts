@@ -1,5 +1,6 @@
 import "server-only";
 import { extractSkills, LANGUAGE_SKILLS } from "../taxonomy";
+import { scoreCommitCoherence, type CommitIdentity } from "../engine/commit-coherence";
 
 // Read-only, least-privilege ingestion: public endpoints only, no write scopes, no private repos.
 const GH_USER = /^[a-z\d](?:[a-z\d]|-(?=[a-z\d])){0,38}$/i;
@@ -25,18 +26,68 @@ async function gh<T>(path: string): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-interface GhRepo { name: string; html_url: string; fork: boolean; pushed_at: string; description: string | null; topics?: string[]; size: number }
+interface GhRepo {
+  name: string; html_url: string; fork: boolean; pushed_at: string; description: string | null; topics?: string[]; size: number;
+  default_branch?: string; parent?: { full_name: string; default_branch: string } | null;
+}
+interface GhCommit {
+  sha: string;
+  commit: { author: { date: string; email: string; name: string } | null; committer: { date: string } | null };
+  author: { login: string } | null;
+}
+interface GhCommitDetail {
+  files?: { filename: string; status: string; additions: number; deletions: number; patch?: string }[];
+}
 
-export async function ingestGithub(username: string, maxRepos = 6): Promise<NewEvidence[]> {
+async function commitHistory(username: string, repo: string): Promise<{ commits: GhCommit[]; truncated: boolean }> {
+  const commits: GhCommit[] = [];
+  for (let page = 1; page <= 6; page++) {
+    const batch = await gh<GhCommit[]>(`/repos/${username}/${repo}/commits?per_page=100&page=${page}`);
+    if (page === 6) return { commits, truncated: batch.length > 0 };
+    commits.push(...batch);
+    if (batch.length < 100) return { commits, truncated: false };
+  }
+  return { commits, truncated: false };
+}
+
+export async function ingestGithub(username: string, institutionalEmail: string, maxRepos = 6): Promise<NewEvidence[]> {
   if (!GH_USER.test(username)) throw new Error("That is not a valid GitHub username.");
-  const repos = (await gh<GhRepo[]>(`/users/${username}/repos?per_page=50&sort=pushed`)).filter((r) => !r.fork && r.size > 0).slice(0, maxRepos);
+  const repos = (await gh<GhRepo[]>(`/users/${username}/repos?per_page=50&sort=pushed`)).filter((r) => r.size > 0).slice(0, maxRepos);
   const out: NewEvidence[] = [];
   for (const repo of repos) {
-    const [langs, commits, contributors] = await Promise.all([
+    const [langs, history, forkAheadBy] = await Promise.all([
       gh<Record<string, number>>(`/repos/${username}/${repo.name}/languages`),
-      gh<{ commit: { author: { date: string } } }[]>(`/repos/${username}/${repo.name}/commits?author=${username}&per_page=100`).catch(() => []),
-      gh<{ login: string; contributions: number }[]>(`/repos/${username}/${repo.name}/contributors?per_page=30`).catch(() => []),
+      commitHistory(username, repo.name),
+      repo.fork && repo.parent?.default_branch && repo.default_branch
+        ? gh<{ ahead_by: number }>(`/repos/${repo.parent.full_name}/compare/${encodeURIComponent(repo.parent.default_branch)}...${encodeURIComponent(`${username}:${repo.default_branch}`)}`).then((comparison) => comparison.ahead_by)
+        : Promise.resolve(null),
     ]);
+    const { commits } = history;
+    const commitIdentities: CommitIdentity[] = commits.map((commit) => ({
+      date: commit.commit.author?.date ?? commit.commit.committer?.date ?? "",
+      email: commit.commit.author?.email ?? null,
+      login: commit.author?.login ?? null,
+    }));
+    const coherence = scoreCommitCoherence(commitIdentities, { username, email: institutionalEmail, fork: repo.fork, forkAheadBy });
+    const latest = commits[0];
+    const diff = latest
+      ? await gh<GhCommitDetail>(`/repos/${username}/${repo.name}/commits/${latest.sha}`)
+      : { files: [] };
+    const changedFiles = (diff.files ?? []).map((file) => ({
+      path: file.filename,
+      status: file.status,
+      additions: file.additions,
+      deletions: file.deletions,
+      patchExcerpt: file.patch?.slice(0, 500) ?? "",
+    }));
+    const codeFile = (diff.files ?? []).find((file) => /\.(?:[cm]?[jt]sx?)$/i.test(file.filename) && file.patch);
+    const sourceSnippet = codeFile?.patch
+      ?.split("\n")
+      .filter((line) => !line.startsWith("@@") && !line.startsWith("\\"))
+      .map((line) => line.startsWith("+") || line.startsWith(" ") ? line.slice(1) : "")
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, 3000) ?? "";
     const total = Object.values(langs).reduce((a, b) => a + b, 0) || 1;
     const skills = new Map<string, number>();
     for (const [lang, bytes] of Object.entries(langs)) {
@@ -44,13 +95,29 @@ export async function ingestGithub(username: string, maxRepos = 6): Promise<NewE
       for (const sk of LANGUAGE_SKILLS[lang] ?? []) skills.set(sk, Math.max(skills.get(sk) ?? 0, Math.round(strength * 100) / 100));
     }
     for (const sk of extractSkills(`${repo.name.replace(/[-_]/g, " ")} ${repo.description ?? ""} ${(repo.topics ?? []).join(" ")}`)) skills.set(sk, Math.max(skills.get(sk) ?? 0, 0.5));
-    if (commits.length) skills.set("git", Math.max(skills.get("git") ?? 0, Math.min(1, commits.length / 30)));
-    const all = contributors.reduce((a, c) => a + c.contributions, 0);
-    const mine = contributors.find((c) => c.login.toLowerCase() === username.toLowerCase())?.contributions ?? commits.length;
-    const days = new Set(commits.map((c) => c.commit.author.date.slice(0, 10)));
+    if (commits.length) skills.set("git", Math.max(skills.get("git") ?? 0, Math.min(1, coherence.commitCount / 30)));
     out.push({
       type: "repo", source: "GitHub", title: repo.name, url: repo.html_url, observed_at: repo.pushed_at,
-      details: { languages: langs, commits: commits.length, activeDays: days.size, authoredPct: all ? Math.round((mine / all) * 100) : 100, description: repo.description },
+      details: {
+        languages: langs,
+        commits: coherence.commitCount,
+        historyTruncated: history.truncated,
+        activeDays: coherence.activeDays,
+        authoredPct: coherence.authoredPct,
+        coherence,
+        fork: repo.fork,
+        forkAheadBy,
+        diffSummary: {
+          commit: latest?.sha ?? null,
+          filesChanged: changedFiles.length,
+          additions: changedFiles.reduce((sum, file) => sum + file.additions, 0),
+          deletions: changedFiles.reduce((sum, file) => sum + file.deletions, 0),
+          files: changedFiles.slice(0, 20),
+        },
+        sourcePath: codeFile?.filename ?? "",
+        sourceSnippet,
+        description: repo.description,
+      },
       skills: [...skills].map(([skill, strength]) => ({ skill, strength })),
     });
   }

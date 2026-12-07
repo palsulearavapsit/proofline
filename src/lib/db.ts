@@ -41,6 +41,26 @@ async function initializePGlite(db: PGlite): Promise<void> {
   }
   await db.exec("alter table users add column if not exists auth_user_id text");
   await db.exec("create unique index if not exists users_auth_user_id_unique on users(auth_user_id) where auth_user_id is not null");
+  await db.transaction(async (tx) => ensureDefenseSchema(tx as unknown as Tx));
+}
+
+async function ensureDefenseSchema(tx: Tx): Promise<void> {
+  await tx.query(`create table if not exists repo_defense_runs (
+    id text primary key, tenant_id text not null, student_id text not null references students(id) on delete cascade,
+    skill text not null, evidence_id int not null references evidence(id) on delete cascade, challenge jsonb not null,
+    status text not null check (status in ('pending','passed','failed','expired')),
+    started_at timestamptz not null default now(), expires_at timestamptz not null, completed_at timestamptz,
+    passed int, total int, code_hash text
+  )`);
+  await tx.query("alter table repo_defense_runs enable row level security");
+  await tx.query("alter table repo_defense_runs force row level security");
+  await tx.query("drop policy if exists tenant_isolation on repo_defense_runs");
+  await tx.query(`create policy tenant_isolation on repo_defense_runs
+    using (tenant_id = current_setting('app.tenant_id', true))
+    with check (tenant_id = current_setting('app.tenant_id', true))`);
+  await tx.query("grant select, insert, update, delete on repo_defense_runs to app_user");
+  await tx.query("alter table drives add column if not exists student_capacity int");
+  await tx.query("alter table drives add column if not exists round_structure jsonb not null default '[]'::jsonb");
 }
 
 async function initializePostgres(pool: Pool): Promise<void> {
@@ -55,6 +75,7 @@ async function initializePostgres(pool: Pool): Promise<void> {
     }
     await tx.query("alter table users add column if not exists auth_user_id text");
     await tx.query("create unique index if not exists users_auth_user_id_unique on users(auth_user_id) where auth_user_id is not null");
+    await ensureDefenseSchema(tx);
   });
 }
 

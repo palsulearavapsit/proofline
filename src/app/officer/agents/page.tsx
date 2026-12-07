@@ -26,6 +26,13 @@ export default async function Agents({ searchParams }: { searchParams: Promise<{
                 <p className="eyebrow">{a.agent} · {a.kind} · {fmtDateTime(a.created_at)}</p>
                 <p className="mt-1 font-display text-lg font-bold leading-snug">{a.summary}</p>
                 {a.affects_candidacy && <Pill tone="warn">Affects candidacy: T&amp;P officer only</Pill>}
+                {a.kind === "drive.allocate" && (
+                  <p className="mt-2 text-sm text-ink-2">
+                    Requested capacity: <strong>{String(a.payload.capacity ?? "—")}</strong>
+                    {Array.isArray(a.payload.round_structure) && a.payload.round_structure.length > 0 && <> · rounds: <strong>{(a.payload.round_structure as string[]).join(" → ")}</strong></>}
+                    {" · "}Proposed: {new Date(String(a.payload.starts_at)).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" })}
+                  </p>
+                )}
                 <ul className="mt-2 list-disc space-y-0.5 pl-5 text-sm text-ink-2">{a.explanation.map((e, i) => <li key={i}>{e}</li>)}</ul>
               </div>
               <form action={decideAction} className="flex w-full flex-col gap-2 sm:w-64">

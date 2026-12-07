@@ -5,6 +5,7 @@ import { setTargetRole } from "@/app/actions/student";
 import { getStudent, skillStates } from "@/lib/services/profile";
 import { ROLES, skillName } from "@/lib/taxonomy";
 import { Card, Flash, Meter, PageHeader, Pill } from "@/components/ui";
+import { IngestLiveJD } from "@/components/IngestLiveJD";
 
 export default async function Targets({ searchParams }: { searchParams: Promise<{ msg?: string }> }) {
   const { msg } = await searchParams;
@@ -18,14 +19,14 @@ export default async function Targets({ searchParams }: { searchParams: Promise<
          (select jsonb_agg(distinct x) from job_descriptions j, jsonb_array_elements_text(j.skills) x where j.company_id = c.id) skills,
          (select jsonb_agg(distinct d.role) from drives d where d.company_id = c.id) roles
        from companies c`),
-    jobs: await rows<{ skills: string[]; posted_at: string }>(tx, "select skills, posted_at from market_jobs"),
+    jobs: await rows<{ skills: string[]; posted_at: string }>(tx, "select skills, posted_at from market_jobs union all select skills, posted_at from job_descriptions"),
   }));
   const fits = d.companies.filter((c) => c.skills?.length).map((c) => ({ ...c, ...companyFit(c.skills!, d.states) })).sort((a, b) => b.fit - a.fit);
   const trends = marketTrends(d.jobs).filter((t) => t.rising);
 
   return (
     <>
-      <PageHeader eyebrow="Targets & skill gap" title="Best-fit companies for you">
+      <PageHeader eyebrow="Targets & skill gap" title="Best-fit companies for you" actions={<IngestLiveJD companies={d.companies} />}>
         Fit counts only your verified skills against each company&rsquo;s job descriptions.
       </PageHeader>
       <Flash msg={msg} />

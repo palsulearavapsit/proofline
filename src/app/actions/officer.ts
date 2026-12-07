@@ -1,18 +1,21 @@
 "use server";
+import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { audit } from "@/lib/audit";
 import { actorOf, requireRole } from "@/lib/auth";
 import { one, rows, withTenant, type Tx } from "@/lib/db";
 import { evaluate, parseRules, type Rule } from "@/lib/engine/eligibility";
+import { evidenceReviewTransition, type EvidenceReviewDecision } from "@/lib/engine/evidence-review";
 import { gapSentence, marketTrends, roleGap } from "@/lib/engine/gap";
 import type { PathItem } from "@/lib/engine/learning";
 import { INTERVIEW_TEMPLATES } from "@/lib/engine/mock";
 import { AT_RISK_BELOW, predict } from "@/lib/engine/predict";
-import { findClashes, parseDates, pickSlot, type Slot } from "@/lib/engine/schedule";
-import { draftInterviewQuestions } from "@/lib/llm";
+import { findClashes, pickSlot, type Slot } from "@/lib/engine/schedule";
+import { draftInterviewQuestions, parseRecruiterReply } from "@/lib/llm";
 import { snapshotFor } from "@/lib/services/drives";
 import { cohort } from "@/lib/services/metrics";
 import { isMinor, recompute } from "@/lib/services/profile";
+import { persistLiveJD } from "@/lib/services/market";
 import { ROLE_BY_ID, SKILL_BY_ID, extractSkills, skillName } from "@/lib/taxonomy";
 
 async function officer() {
@@ -116,13 +119,26 @@ export async function decideAction(form: FormData) {
         const weak = Math.round((c.filter((s) => s.states[String(p.skill)] !== "verified").length / Math.max(1, c.length)) * 100);
         await tx.query("insert into interventions (tenant_id, skill, title, held_on, cohort, before_pct) values ($1,$2,$3,current_date + 14,'All 2027',$4)", [tid, p.skill, `${skillName(String(p.skill))} workshop`, weak]);
       } else if (a.kind === "drive.allocate") {
-        const clash = await clashesWith(tx, [{ starts_at: String(p.starts_at), ends_at: String(p.ends_at), venue: String(p.venue) }]);
+        const role = ROLE_BY_ID[String(p.role)];
+        const company = await one<{ id: string }>(tx, "select id from companies where id=$1", [p.company_id]);
+        const startsAt = new Date(String(p.starts_at)), endsAt = new Date(String(p.ends_at));
+        if (!role || !company || !(Number(p.ctc) > 0) || !String(p.title ?? "").trim() ||
+          Number.isNaN(startsAt.getTime()) || Number.isNaN(endsAt.getTime()) || endsAt <= startsAt) {
+          return "!Drive proposal is incomplete; rerun the reply parser.";
+        }
+        const clash = await clashesWith(tx, [{ starts_at: startsAt.toISOString(), ends_at: endsAt.toISOString(), venue: String(p.venue) }]);
         if (clash) return `!Can't confirm: the slot now clashes with ${clash}. Re-run the allocation agent.`;
         const rs = await one<{ id: number }>(tx, "select id from rule_sets where name='Standard tech drive' order by version desc limit 1");
-        const d = await one<{ id: number }>(tx, "insert into drives (tenant_id, company_id, title, role, ctc, status, rule_set_id, jd_skills, batch) values ($1,$2,$3,$4,$5,'scheduled',$6,$7,2027) returning id",
-          [tid, p.company_id, p.title, p.role, p.ctc, rs!.id, JSON.stringify(ROLE_BY_ID[String(p.role)].requires.filter((r) => r.weight >= 0.7).map((r) => r.skill))]);
-        await tx.query("insert into drive_events (tenant_id, drive_id, kind, starts_at, ends_at, venue) values ($1,$2,'Pre-placement talk + test',$3,$4,$5)", [tid, d!.id, p.starts_at, p.ends_at, p.venue]);
+        if (!rs) return "!No Standard tech drive rule set exists. Create a rule set before approving.";
+        const rounds = Array.isArray(p.round_structure) ? p.round_structure.filter((round): round is string => typeof round === "string") : [];
+        const capacity = Number(p.capacity);
+        if (!Number.isInteger(capacity) || capacity < 1 || capacity > 5000) return "!Drive proposal has invalid student capacity.";
+        const d = await one<{ id: number }>(tx, "insert into drives (tenant_id, company_id, title, role, ctc, status, rule_set_id, jd_skills, batch, student_capacity, round_structure) values ($1,$2,$3,$4,$5,'scheduled',$6,$7,2027,$8,$9) returning id",
+          [tid, p.company_id, p.title, p.role, p.ctc, rs.id, JSON.stringify(role.requires.filter((r) => r.weight >= 0.7).map((r) => r.skill)), capacity, JSON.stringify(rounds)]);
+        await tx.query("insert into drive_events (tenant_id, drive_id, kind, starts_at, ends_at, venue) values ($1,$2,$3,$4,$5,$6)",
+          [tid, d!.id, rounds.length ? rounds.join(" + ").slice(0, 100) : "Pre-placement talk + test", p.starts_at, p.ends_at, p.venue]);
         await tx.query("update mail_outbox set status='allocated' where id=$1", [p.outbox_id]);
+        await audit(tx, tid, actor, "drive.created", "drive", d!.id, { title: p.title, companyId: p.company_id, role: p.role, capacity, rounds, slot: { starts_at: p.starts_at, ends_at: p.ends_at, venue: p.venue } });
       } else if (a.kind === "evidence.review") {
         await attestSkill(tx, tid, String(p.studentId), String(p.skill), `Mentor reviewed project ${String(p.url)}`, actor, String(p.url));
         const path = await one<{ items: PathItem[] }>(tx, "select items from learning_paths where id=$1", [p.pathId]);
@@ -140,11 +156,18 @@ export async function decideAction(form: FormData) {
   back(String(form.get("back") ?? "/officer/agents"), msg);
 }
 
-async function attestSkill(tx: Tx, tid: string, studentId: string, skill: string, title: string, actor: string, url: string | null = null) {
-  await tx.query("insert into evidence (tenant_id, student_id, type, source, title, url, details, skills, observed_at) values ($1,$2,'mentor_attestation','Mentor',$3,$4,$5,$6,now())",
-    [tid, studentId, title, url, JSON.stringify({ attestedBy: actor, method: "walkthrough + live modification" }), JSON.stringify([{ skill, strength: 0.9 }])]);
-  await audit(tx, tid, actor, "evidence.attested", "student", studentId, { skill, title });
-  await recompute(tx, tid, studentId, "profiling-agent");
+async function attestSkill(
+  tx: Tx, tid: string, studentId: string, skill: string, title: string, actor: string, url: string | null = null,
+  extra: Record<string, unknown> = {}, recomputeNow = true,
+) {
+  const attestedAt = new Date().toISOString();
+  await tx.query("insert into evidence (tenant_id, student_id, type, source, title, url, details, skills, observed_at) values ($1,$2,'mentor_attestation','Mentor',$3,$4,$5,$6,$7)",
+    [tid, studentId, title, url, JSON.stringify({
+      attestedBy: actor, attesterUserId: actor.split(":").pop(), attestedAt,
+      method: "faculty/mentor attestation", ...extra,
+    }), JSON.stringify([{ skill, strength: 0.9 }]), attestedAt]);
+  await audit(tx, tid, actor, "evidence.attested", "student", studentId, { skill, title, ...extra });
+  if (recomputeNow) await recompute(tx, tid, studentId, "profiling-agent");
 }
 
 export async function attest(form: FormData) {
@@ -155,6 +178,61 @@ export async function attest(form: FormData) {
   if (!SKILL_BY_ID[skill]) back(`/officer/students/${sid}`, "!Pick a skill");
   await withTenant(tid, (tx) => attestSkill(tx, tid, sid, skill, `${method}: ${skillName(skill)}`, actor));
   back(`/officer/students/${sid}`, `Recorded mentor sign-off for ${skillName(skill)}. The profile was recomputed.`);
+}
+
+export async function reviewSubmittedEvidence(form: FormData) {
+  const { u, tid, actor } = await officer();
+  const id = num(form.get("evidence"));
+  const decision = String(form.get("decision")) as EvidenceReviewDecision;
+  const note = String(form.get("note") ?? "").trim().slice(0, 1000);
+  if (!Number.isInteger(id) || id < 1 || !["attest", "request_revision"].includes(decision)) back("/officer", "!Choose a valid evidence review action");
+  if (decision === "request_revision" && note.length < 5) back("/officer", "!Add a short explanation when requesting a revision");
+  const message = await withTenant(tid, async (tx) => {
+    const submission = await one<{
+      id: number; student_id: string; student_name: string; branch: string; title: string;
+      url: string | null; details: Record<string, unknown>; skills: { skill: string; strength: number }[];
+    }>(tx, `select e.id, e.student_id, s.name student_name, s.branch, e.title, e.url, e.details, e.skills
+      from evidence e join students s on s.id=e.student_id
+      where e.id=$1 and e.source='Submitted by student'`, [id]);
+    if (!submission || (u.role === "dept_head" && submission.branch !== u.branch)) return "!Submission not found in your review scope";
+    const next = evidenceReviewTransition(String(submission.details.reviewStatus ?? "pending"), decision);
+    if (!next) return "!This evidence submission has already been reviewed";
+    if (decision === "attest" && (!submission.skills.length || submission.skills.some((item) => !SKILL_BY_ID[item.skill]))) {
+      return "!Submission contains an invalid skill tag and cannot be attested";
+    }
+
+    const updateDetails = decision === "attest"
+      ? { reviewStatus: next, reviewedBy: actor, attesterUserId: u.id, reviewedAt: new Date().toISOString(), verificationNote: note || null }
+      : { reviewStatus: next, revisionRequestedBy: actor, revisionRequestedAt: new Date().toISOString(), revisionNote: note };
+    const updated = await one<{ id: number }>(tx,
+      `update evidence set details=details || $2::jsonb
+       where id=$1 and source='Submitted by student' and coalesce(details->>'reviewStatus','pending')='pending'
+       returning id`,
+      [id, JSON.stringify(updateDetails)]);
+    if (!updated) return "!This evidence submission has already been reviewed";
+
+    if (decision === "attest") {
+      for (const item of submission.skills) {
+        await attestSkill(
+          tx, tid, submission.student_id, item.skill, `Attested: ${submission.title}`, actor, submission.url,
+          { sourceEvidenceId: id, attesterUserId: u.id, verificationNote: note || null }, false,
+        );
+      }
+      await recompute(tx, tid, submission.student_id, "profiling-agent");
+      await audit(tx, tid, actor, "evidence.submission_attested", "evidence", id, {
+        studentId: submission.student_id, skills: submission.skills.map((item) => item.skill), note: note || null,
+      });
+      return `Attested "${submission.title}" for ${submission.student_name}.`;
+    }
+
+    await audit(tx, tid, actor, "evidence.revision_requested", "evidence", id, {
+      studentId: submission.student_id, note,
+    });
+    return `Requested a revision for "${submission.title}".`;
+  });
+  revalidatePath("/officer");
+  revalidatePath("/student");
+  back("/officer", message);
 }
 
 export async function recordParentalConsent(form: FormData) {
@@ -352,24 +430,73 @@ export async function recordReply(form: FormData) {
 }
 
 export async function runAllocationAgent(form: FormData) {
-  const { tid } = await officer();
-  const id = num(form.get("mail"));
+  const { tid, actor } = await officer();
+  const mailId = num(form.get("mail"));
+  const rawReply = String(form.get("reply") ?? "").trim().slice(0, 3000);
+  const selectedCompany = String(form.get("company") ?? "");
+  if (rawReply && !selectedCompany) back("/officer/mail", "!Choose the company that sent this reply.");
+  const source = await withTenant(tid, async (tx) => {
+    if (rawReply) {
+      const company = await one<{ id: string; name: string; past_ctc: string | null }>(tx, "select id, name, past_ctc from companies where id=$1", [selectedCompany]);
+      if (!company) return undefined;
+      const mail = await one<{ id: number }>(
+        tx,
+        "insert into mail_outbox (tenant_id, company_id, subject, body, status, reply, replied_at) values ($1,$2,'Inbound recruiter reply','', 'replied',$3,now()) returning id",
+        [tid, company.id, rawReply],
+      );
+      await audit(tx, tid, actor, "mail.reply_recorded", "mail_outbox", mail!.id, { source: "officer_simulation" });
+      return { id: mail!.id, reply: rawReply, company_id: company.id, name: company.name, past_ctc: company.past_ctc };
+    }
+    return one<{ id: number; reply: string; company_id: string; name: string; past_ctc: string | null }>(
+      tx,
+      "select m.id, m.reply, m.company_id, c.name, c.past_ctc from mail_outbox m join companies c on c.id=m.company_id where m.id=$1",
+      [mailId],
+    );
+  });
+  if (!source || !source.reply) return back("/officer/mail", "!No recruiter reply found. Paste a reply or select a replied message.");
+  const constraints = await parseReplyForOfficer(source.reply, source.name);
+  const context = await withTenant(tid, async (tx) => ({
+    events: await rows<Slot>(tx, "select e.starts_at, e.ends_at, e.venue from drive_events e join drives d on d.id=e.drive_id where d.status <> 'closed'"),
+    students: await cohort(tx),
+  }));
+  const hours = Math.min(10, Math.max(2, constraints.rounds.length * 2 || 4));
+  const { slot, reason } = pickSlot(constraints.preferredDates, context.events, hours);
+  const available = context.students.filter((student) => /\b(cse|cs|it|information technology|computer science)\b/i.test(student.branch)).length;
+  const clashReason = `NO_CLASH: ${new Date(slot.starts_at).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" })} has no overlap with existing tenant drives.`;
+  const capacityReason = available >= constraints.capacity
+    ? `CAPACITY: fits ${constraints.capacity} requested seats within ${available} CSE/IT students.`
+    : `CAPACITY_REVIEW: ${constraints.capacity} seats requested; current CSE/IT cohort is ${available}. Officer should confirm capacity.`;
+  const skills = extractSkills(source.reply);
   const msg = await withTenant(tid, async (tx) => {
-    const m = await one<{ reply: string; company_id: string; name: string; past_ctc: string }>(tx, "select m.reply, m.company_id, c.name, c.past_ctc from mail_outbox m join companies c on c.id=m.company_id where m.id=$1", [id]);
-    if (!m?.reply) return "!No reply to read yet";
-    const dates = parseDates(m.reply);
-    const ev = await rows<Slot>(tx, "select e.starts_at, e.ends_at, e.venue from drive_events e join drives d on d.id=e.drive_id where d.status <> 'closed'");
-    const { slot, reason } = pickSlot(dates, ev);
-    const skills = extractSkills(m.reply);
-    const roleId = /data analyst|analytics/i.test(m.reply) ? "data_analyst" : /front/i.test(m.reply) ? "frontend" : /ml|machine learning/i.test(m.reply) ? "ml_engineer" : /devops|cloud/i.test(m.reply) ? "devops" : "backend";
-    await tx.query("delete from agent_actions where kind='drive.allocate' and status='proposed' and payload->>'outbox_id'=$1", [String(id)]);
-    await logAgent(tx, tid, "scheduling-agent", "drive.allocate", `Allocate ${m.name} on ${new Date(slot.starts_at).toDateString()} (${ROLE_BY_ID[roleId].name})`, {
-      payload: { outbox_id: id, company_id: m.company_id, title: `${ROLE_BY_ID[roleId].name}`, role: roleId, ctc: Number(m.past_ctc), starts_at: new Date(slot.starts_at).toISOString(), ends_at: new Date(slot.ends_at).toISOString(), venue: slot.venue },
-      explanation: [`Dates found in the reply: ${dates.map((d) => d.toDateString()).join(", ") || "none"}.`, reason, `Role inferred from the reply${skills.length ? `; skills mentioned: ${skills.map(skillName).join(", ")}` : ""}.`, "No drive is created until you confirm."],
+    await tx.query("delete from agent_actions where kind='drive.allocate' and status='proposed' and payload->>'outbox_id'=$1", [String(source.id)]);
+    await logAgent(tx, tid, "scheduling-agent", "drive.allocate", `Allocate ${source.name} on ${new Date(slot.starts_at).toDateString()} (${ROLE_BY_ID[constraints.role].name})`, {
+      payload: {
+        outbox_id: source.id, company_id: source.company_id,
+        title: ROLE_BY_ID[constraints.role].name, role: constraints.role,
+        ctc: Number(source.past_ctc) > 0 ? Number(source.past_ctc) : 1,
+        capacity: constraints.capacity, round_structure: constraints.rounds,
+        starts_at: new Date(slot.starts_at).toISOString(), ends_at: new Date(slot.ends_at).toISOString(), venue: slot.venue,
+      },
+      explanation: [
+        clashReason, capacityReason, `PREFERRED_DATES: ${constraints.preferredDates.map((date) => date.toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" })).join(", ") || "none found"}. ${reason}`,
+        `ROLE: ${ROLE_BY_ID[constraints.role].name}; ${skills.length ? `skills mentioned: ${skills.map(skillName).join(", ")}.` : "no taxonomy skills explicitly mentioned."}`,
+        `COMPANY: ${constraints.companyName} resolved from the selected tenant company.`,
+        `ROUNDS: ${constraints.rounds.join(", ") || "not specified in reply."}`,
+        constraints.parserNote,
+        "HUMAN_APPROVAL_REQUIRED: no drive is created until an officer approves this proposal.",
+      ],
     });
-    return `Scheduling agent proposed ${new Date(slot.starts_at).toDateString()} for ${m.name}. Confirm it in Approvals.`;
+    return `Scheduling agent proposed ${new Date(slot.starts_at).toDateString()} for ${source.name}. Confirm it in Approvals.`;
   });
   back("/officer/mail", msg);
+}
+
+async function parseReplyForOfficer(reply: string, companyName: string): Promise<Awaited<ReturnType<typeof parseRecruiterReply>>> {
+  try {
+    return await parseRecruiterReply(reply, companyName);
+  } catch (error) {
+    return back("/officer/mail", `!Could not parse recruiter reply: ${error instanceof Error ? error.message : "include a supported role and student capacity"}`);
+  }
 }
 
 // ---------------- Mock drive setup ----------------
@@ -466,10 +593,8 @@ export async function addJD(form: FormData) {
   const title = String(form.get("title") ?? "").trim().slice(0, 120);
   const text = String(form.get("text") ?? "").trim().slice(0, 8000);
   if (!title || text.length < 30) back("/officer/market", "!Paste the full job description (at least a few lines)");
-  const skills = extractSkills(text);
-  await withTenant(tid, async (tx) => {
-    await tx.query("insert into job_descriptions (tenant_id, company_id, title, text, skills) values ($1,$2,$3,$4,$5)", [tid, company || null, title, text, JSON.stringify(skills)]);
-    await audit(tx, tid, actor, "jd.ingested", "job_description", null, { title, skills });
-  });
-  back("/officer/market", `Parsed the JD: found ${skills.length} skills (${skills.map(skillName).join(", ") || "none"}).`);
+  const result = await withTenant(tid, (tx) => persistLiveJD(tx, tid, actor, company || null, title, text));
+  revalidatePath("/officer");
+  revalidatePath("/student/targets");
+  back("/officer/market", `Parsed the JD: found ${result.skills.length} skills (${result.skills.map(skillName).join(", ") || "none"}). ${result.proposals ? `${result.proposals} workshop recommendation(s) added to Approvals.` : ""}`);
 }

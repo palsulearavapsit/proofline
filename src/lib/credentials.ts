@@ -16,6 +16,7 @@ export interface Credential {
     name: string;
     achievement: { type: string; name: string; criteria: { narrative: string }; alignment: { targetName: string; targetFramework: string }[] };
     evidenceCount: number;
+    attestations?: { title: string; attesterId: string | null; attestedAt: string | null; note: string | null }[];
   };
   proof?: { type: string; cryptosuite: string; verificationMethod: string; created: string; proofValue: string };
 }

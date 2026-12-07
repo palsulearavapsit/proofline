@@ -57,3 +57,7 @@ export function marketTrends(jobs: { skills: string[]; posted_at: string | Date 
 export function gapSentence(t: Trend, cohortPct: number): string {
   return `${t.recentPct}% of new job postings ask for ${skillName(t.skill)} (was ${t.priorPct}%), but only ${cohortPct}% of the batch is verified in it.`;
 }
+
+export function needsTrainingProposal(demandPct: number, verifiedCoveragePct: number): boolean {
+  return demandPct > 30 && verifiedCoveragePct < 15;
+}

@@ -69,13 +69,13 @@ export async function metrics(tx: Tx, branch?: string | null): Promise<Metrics> 
 }
 
 /** % of students (whose target role needs the skill) NOT verified in it, by branch. */
-export function heatmap(c: CohortStudent[]): { branches: string[]; cells: Record<string, Record<string, { weak: number; n: number }>> } {
+export function heatmap(c: CohortStudent[], skills: string[] = HEAT_SKILLS): { branches: string[]; cells: Record<string, Record<string, { weak: number; n: number }>> } {
   const branches = [...new Set(c.map((s) => s.branch))].sort();
   const cells: Record<string, Record<string, { weak: number; n: number }>> = {};
   for (const b of [...branches, "All"]) {
     cells[b] = {};
     const pool = b === "All" ? c : c.filter((s) => s.branch === b);
-    for (const k of HEAT_SKILLS) {
+    for (const k of skills) {
       const needs = pool.filter((s) => ROLE_BY_ID[s.target_role]?.requires.some((r) => r.skill === k));
       cells[b][k] = { n: needs.length, weak: needs.length ? Math.round((needs.filter((s) => s.states[k] !== "verified").length / needs.length) * 100) : -1 };
     }

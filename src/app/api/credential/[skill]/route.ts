@@ -14,8 +14,18 @@ export async function GET(_req: Request, { params }: { params: Promise<{ skill: 
   const row = await withTenant(tid, async (tx) => {
     const r = await one<{ verified_at: string; expires_at: string; n: number; name: string }>(tx,
       "select k.verified_at, k.expires_at, jsonb_array_length(k.evidence_ids) n, s.name from student_skills k join students s on s.id=k.student_id where k.student_id=$1 and k.skill=$2 and k.state='verified'", [u.student_id, skill]);
-    if (r) await audit(tx, tid, `student:${u.id}`, "credential.issued", "student", u.student_id, { skill });
-    return r;
+    if (!r) return null;
+    const attestations = await one<{ items: { title: string; attesterId: string | null; attestedAt: string | null; note: string | null }[] }>(tx,
+      `select coalesce(jsonb_agg(jsonb_build_object(
+        'title', e.title, 'attesterId', e.details->>'attesterUserId',
+        'attestedAt', e.details->>'attestedAt', 'note', e.details->>'verificationNote'
+      ) order by e.created_at), '[]'::jsonb) items
+      from evidence e
+      where e.student_id=$1 and e.type='mentor_attestation'
+        and exists (select 1 from jsonb_array_elements(e.skills) skill where skill->>'skill'=$2)`,
+      [u.student_id, skill]);
+    await audit(tx, tid, `student:${u.id}`, "credential.issued", "student", u.student_id, { skill });
+    return { ...r, attestations: attestations?.items ?? [] };
   });
   // Evidence-gated: no credential for a skill that is not currently verified.
   if (!row) return NextResponse.json({ error: "This skill is not verified, so no credential can be issued." }, { status: 403 });
@@ -29,6 +39,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ skill: 
     validUntil: row.expires_at ? new Date(row.expires_at).toISOString() : null,
     credentialSubject: {
       type: "AchievementSubject", name: row.name, evidenceCount: Number(row.n),
+      attestations: row.attestations,
       achievement: { type: "Achievement", name: `Verified skill: ${s.name}`, criteria: { narrative: "Backed by coherent code, an assessment at or above the pass mark, or a mentor sign-off, within the last year." }, alignment: [{ targetName: s.esco, targetFramework: "ESCO" }] },
     },
   }, key!.sign_private_key, `urn:proofline:tenant:${tid}#key-1`);
