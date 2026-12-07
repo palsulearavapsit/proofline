@@ -7,32 +7,38 @@ import { homeFor, SESSION_COOKIE, type Role } from "@/lib/auth";
 import { one, withSystem, withTenant } from "@/lib/db";
 import { createSupabaseServerClient, isSupabaseAuthConfigured } from "@/lib/supabase/server";
 
+function authStatus(form: FormData, message: string): never {
+  const destination = form.get("returnTo") === "/login" ? "/login" : "/";
+  redirect(`${destination}?msg=${encodeURIComponent(`!${message}`)}`);
+}
+
 export async function login(form: FormData): Promise<void> {
   const userId = String(form.get("userId") ?? "");
-  if (userId && process.env.NODE_ENV !== "production") {
+  const demoModeEnabled = process.env.NODE_ENV !== "production" || process.env.PROOFLINE_DEMO_MODE === "true";
+  if (userId && demoModeEnabled) {
     const user = await withSystem((tx) => one<{ id: string; role: Role; tenant_id: string | null }>(tx, "select id, role, tenant_id from users where id = $1", [userId]));
-    if (!user) redirect("/?msg=!Unknown demo user");
+    if (!user) authStatus(form, "Unknown demo user.");
     const token = randomBytes(32).toString("hex");
     await withSystem((tx) => tx.query("insert into sessions (token, user_id) values ($1, $2)", [token, user.id]));
     if (user.tenant_id) await withTenant(user.tenant_id, (tx) => audit(tx, user.tenant_id!, `${user.role}:${user.id}`, "auth.login", "user", user.id));
-    (await cookies()).set(SESSION_COOKIE, token, { httpOnly: true, sameSite: "lax", secure: false, path: "/", maxAge: 60 * 60 * 12 });
+    (await cookies()).set(SESSION_COOKIE, token, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 60 * 60 * 12 });
     redirect(homeFor(user.role));
   }
 
-  if (!isSupabaseAuthConfigured()) redirect("/?msg=!Supabase Auth is not configured.");
+  if (!isSupabaseAuthConfigured()) authStatus(form, "Supabase Auth is not configured.");
   const email = String(form.get("email") ?? "").trim();
   const password = String(form.get("password") ?? "");
-  if (!email || !password) redirect("/?msg=!Enter your email and password.");
+  if (!email || !password) authStatus(form, "Enter your email and password.");
 
   const supabase = await createSupabaseServerClient();
   const { error: signInError } = await supabase.auth.signInWithPassword({ email, password });
-  if (signInError) redirect("/?msg=!Sign-in failed. Check your credentials or contact your administrator.");
+  if (signInError) authStatus(form, "Sign-in failed. Check your credentials or contact your administrator.");
 
   const { data, error } = await supabase.auth.getClaims();
   const authUserId = data?.claims?.sub;
   if (error || typeof authUserId !== "string") {
     await supabase.auth.signOut();
-    redirect("/?msg=!Unable to verify your sign-in. Please try again.");
+    authStatus(form, "Unable to verify your sign-in. Please try again.");
   }
 
   const user = await withSystem((tx) => one<{ id: string; role: Role; tenant_id: string | null }>(
@@ -40,10 +46,38 @@ export async function login(form: FormData): Promise<void> {
   ));
   if (!user) {
     await supabase.auth.signOut();
-    redirect("/?msg=!This account has not been provisioned. Contact your administrator.");
+    authStatus(form, "This account has not been provisioned. Contact your administrator.");
   }
   if (user.tenant_id) await withTenant(user.tenant_id, (tx) => audit(tx, user.tenant_id!, `${user.role}:${user.id}`, "auth.login", "user", user.id));
   redirect(homeFor(user.role));
+}
+
+export async function requestAccount(form: FormData): Promise<void> {
+  const email = String(form.get("email") ?? "").trim();
+  const password = String(form.get("password") ?? "");
+  const name = String(form.get("name") ?? "").trim();
+  const institution = String(form.get("institution") ?? "").trim();
+  const requestedRole = String(form.get("role") ?? "");
+
+  if (!email || !password || !name || !institution) authStatus(form, "Complete all fields to submit your account request.");
+  if (password.length < 8) authStatus(form, "Use a password with at least 8 characters.");
+  if (!["student", "officer", "recruiter"].includes(requestedRole)) authStatus(form, "Choose a valid account role.");
+  if (!isSupabaseAuthConfigured()) authStatus(form, "Account creation is not configured here. Contact your institution administrator.");
+
+  const supabase = await createSupabaseServerClient();
+  const { error } = await supabase.auth.signUp({
+    email,
+    password,
+    options: { data: { name, requested_role: requestedRole, institution } },
+  });
+  if (error) {
+    authStatus(form, "We could not submit your request. Public sign-up may be restricted; contact your institution administrator.");
+  }
+
+  authStatus(
+    form,
+    "If registration is enabled, check your email. Workspace access still requires your institution to provision your account.",
+  );
 }
 
 export async function logout(): Promise<void> {

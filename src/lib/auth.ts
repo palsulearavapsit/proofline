@@ -24,7 +24,8 @@ export const SESSION_COOKIE = "piq_session";
 
 export async function currentUser(): Promise<SessionUser | null> {
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  if (process.env.NODE_ENV !== "production" && token && /^[a-f0-9]{64}$/.test(token)) {
+  const demoModeEnabled = process.env.NODE_ENV !== "production" || process.env.PROOFLINE_DEMO_MODE === "true";
+  if (demoModeEnabled && token && /^[a-f0-9]{64}$/.test(token)) {
     const demoUser = await withSystem((tx) => one<SessionUser>(tx,
       `select u.*, t.name as tenant_name from sessions s join users u on u.id = s.user_id
        left join tenants t on t.id = u.tenant_id where s.token = $1 and s.created_at > now() - interval '12 hours'`, [token]));
