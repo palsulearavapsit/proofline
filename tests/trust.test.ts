@@ -19,6 +19,13 @@ async function asTenant<T>(tid: string, fn: (tx: { query: PGlite["query"] }) => 
     return fn(tx as unknown as { query: PGlite["query"] });
   });
 }
+async function asSystem<T>(fn: (tx: { query: PGlite["query"] }) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.query("set local role app_user");
+    await tx.query("select set_config('app.system', 'true', true)");
+    return fn(tx as unknown as { query: PGlite["query"] });
+  });
+}
 async function fails(tid: string, sql: string, params: unknown[] = []): Promise<boolean> {
   try { await asTenant(tid, (tx) => tx.query(sql, params)); return false; } catch { return true; }
 }
@@ -31,10 +38,32 @@ beforeAll(async () => {
 });
 
 describe("on-demand production demo persona seed", () => {
+  test("transaction-local role switching and scope settings survive the guarded DO block", async () => {
+    await db.transaction(async (tx) => {
+      await tx.query(`do $$ begin
+        set local role app_user;
+      exception when insufficient_privilege or undefined_object then
+        null;
+      end $$`);
+      await tx.query("select set_config('app.tenant_id', 'nit', true), set_config('app.system', 'false', true)");
+      const { rows } = await tx.query<{ role: string; tenant_id: string; system: string }>(
+        "select current_user as role, current_setting('app.tenant_id', true) as tenant_id, current_setting('app.system', true) as system",
+      );
+      expect(rows[0]).toEqual({ role: "app_user", tenant_id: "nit", system: "false" });
+    });
+  });
+
+  test("schema and RLS migrations can run repeatedly", async () => {
+    await db.exec(SCHEMA);
+    await db.exec(rlsSql());
+    await db.exec(SCHEMA);
+    await db.exec(rlsSql());
+  });
+
   test("restores missing demo accounts idempotently", async () => {
     await db.query("delete from users where id = $1", ["nit-hod"]);
-    await seedDemoPersonas(db);
-    await seedDemoPersonas(db);
+    await asSystem((tx) => seedDemoPersonas(tx));
+    await asSystem((tx) => seedDemoPersonas(tx));
 
     const users = await db.query<{ id: string; name: string; role: string; tenant_id: string | null }>(
       "select id, name, role, tenant_id from users where id = any($1::text[]) order by id",
@@ -50,6 +79,25 @@ describe("on-demand production demo persona seed", () => {
       "select count(*) n from students where id in ('nit-s001', 'nit-s900') and tenant_id='nit'",
     );
     expect(Number(students.rows[0]?.n)).toBe(2);
+
+    const baseline = await db.query<{ aptitude: number; evidence: number; replies: number; proposals: number; attempts: number; drives: number }>(
+      `select
+        (select count(*) from questions where tenant_id='nit' and kind='aptitude' and id between 970100 and 970249) aptitude,
+        (select count(*) from evidence where tenant_id='nit' and id between 970001 and 970003) evidence,
+        (select count(*) from mail_outbox where tenant_id='nit' and id=974001 and status='replied') replies,
+        (select count(*) from agent_actions where tenant_id='nit' and id in (976000,976001) and status='proposed') proposals,
+        (select count(*) from mock_attempts where tenant_id='nit' and id=972000) attempts,
+        (select count(*) from drives where tenant_id='nit' and id=973000) drives`,
+    );
+    expect(baseline.rows[0]).toMatchObject({
+      aptitude: expect.any(Number),
+      evidence: 3,
+      replies: 1,
+      proposals: 2,
+      attempts: 1,
+      drives: 1,
+    });
+    expect(baseline.rows[0].aptitude).toBeGreaterThanOrEqual(30);
   });
 });
 
