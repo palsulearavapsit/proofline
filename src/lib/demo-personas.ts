@@ -88,6 +88,7 @@ export const DEMO_PERSONAS = [
 ] as const;
 
 export const DEMO_PERSONA_IDS: string[] = DEMO_PERSONAS.map(({ id }) => id);
+export const DEMO_SESSION_COOKIE = "piq_session";
 
 export function demoModeEnabled(): boolean {
   return process.env.NODE_ENV !== "production" || process.env.PROOFLINE_DEMO_MODE === "true";

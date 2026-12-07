@@ -164,7 +164,7 @@ export function AuthExperience({
           </div>
 
           {showDemo && personas.length > 0 && (
-            <details className="group mt-5 rounded-xl border border-[#e1e7e0] bg-white/70">
+            <details open={showDemo} className="group mt-5 rounded-xl border border-[#e1e7e0] bg-white/70">
               <summary className="flex cursor-pointer list-none items-center justify-between gap-4 px-4 py-3.5 [&::-webkit-details-marker]:hidden">
                 <span><span className="block text-xs font-bold text-ink">Hackathon Demo Sandbox</span><span className="mt-0.5 block text-[10px] text-ink-2">One-click personas · local/demo mode only</span></span>
                 <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#eef3ee] text-sm font-semibold text-ink-2 transition-transform group-open:rotate-45" aria-hidden>+</span>

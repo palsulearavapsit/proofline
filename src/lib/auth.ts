@@ -2,7 +2,7 @@ import "server-only";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { ensureDemoSeeded, one, withSystem } from "./db";
-import { DEMO_PERSONAS, demoModeEnabled, type DemoPersona } from "./demo-personas";
+import { DEMO_PERSONAS, DEMO_SESSION_COOKIE, demoModeEnabled, type DemoPersona } from "./demo-personas";
 import { createSupabaseServerClient, isSupabaseAuthConfigured } from "./supabase/server";
 
 export type Role = "student" | "officer" | "dept_head" | "recruiter" | "uni_admin";
@@ -21,15 +21,14 @@ export interface SessionUser {
   tenant_name: string | null;
 }
 
-export const SESSION_COOKIE = "piq_session";
+export const SESSION_COOKIE = DEMO_SESSION_COOKIE;
 
 export async function currentUser(): Promise<SessionUser | null> {
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
   if (demoModeEnabled() && token && /^[a-f0-9]{64}$/.test(token)) {
-    const demoUser = await withSystem((tx) => one<SessionUser>(tx,
+    return (await withSystem((tx) => one<SessionUser>(tx,
       `select u.*, t.name as tenant_name from sessions s join users u on u.id = s.user_id
-       left join tenants t on t.id = u.tenant_id where s.token = $1 and s.created_at > now() - interval '12 hours'`, [token]));
-    if (demoUser) return demoUser;
+       left join tenants t on t.id = u.tenant_id where s.token = $1 and s.created_at > now() - interval '12 hours'`, [token]))) ?? null;
   }
 
   if (!isSupabaseAuthConfigured()) return null;
