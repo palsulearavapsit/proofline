@@ -14,7 +14,7 @@ import { findClashes, pickSlot, type Slot } from "@/lib/engine/schedule";
 import { draftInterviewQuestions, parseRecruiterReply } from "@/lib/llm";
 import { snapshotFor } from "@/lib/services/drives";
 import { cohort } from "@/lib/services/metrics";
-import { isMinor, recompute } from "@/lib/services/profile";
+import { isMinor, invalidateProfileCache, recompute } from "@/lib/services/profile";
 import { persistLiveJD } from "@/lib/services/market";
 import { ROLE_BY_ID, SKILL_BY_ID, extractSkills, skillName } from "@/lib/taxonomy";
 
@@ -237,6 +237,7 @@ export async function reviewSubmittedEvidence(form: FormData) {
   });
   revalidatePath("/officer");
   revalidatePath("/student");
+  revalidatePath("/student/profile");
   back("/officer", message);
 }
 
@@ -603,6 +604,8 @@ export async function closeDataRequest(form: FormData) {
     const r = await one<{ kind: string; student_id: string }>(tx, "update data_requests set status='completed' where id=$1 returning kind, student_id", [id]);
     if (r?.kind === "erasure") {
       // Erase evidence and derived data; the audit trail keeps only the fact that erasure happened.
+      invalidateProfileCache(tid, r.student_id);
+      await tx.query("delete from profile_cache where tenant_id=$1 and student_id=$2", [tid, r.student_id]);
       await tx.query("delete from evidence where student_id=$1", [r.student_id]);
       await recompute(tx, tid, r.student_id, "privacy-agent");
     }

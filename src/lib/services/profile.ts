@@ -108,6 +108,7 @@ export async function recompute(tx: Tx, tenantId: string, studentId: string, act
     [tenantId, studentId, JSON.stringify(payload), expiresAt],
   );
   profileCache.set(profileKey(tenantId, studentId), { payload, expiresAt });
+  invalidateRoleGapCache(tenantId, studentId);
   await tx.query("insert into agent_actions (tenant_id, agent, kind, summary, payload, status) values ($1,'profiling-agent','profile.recompute',$2,$3,'auto_applied')",
     [tenantId, `Recomputed ${s.name}'s profile: ${changes.length} state change(s)`, JSON.stringify({ studentId, changes })]);
   return { changed: changes.length };

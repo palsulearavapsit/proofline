@@ -72,7 +72,6 @@ async function commitHistory(username: string, repo: string): Promise<{ commits:
   for (const page of pages) {
     if (page.status === "fulfilled") commits.push(...page.value);
   }
-  const first = pages.find((page) => page.status === "fulfilled");
   return { commits, truncated: pages.every((page) => page.status === "fulfilled") && commits.length >= 600 };
 }
 
@@ -90,7 +89,8 @@ export async function ingestGithub(username: string, institutionalEmail: string,
           ? gh<{ ahead_by: number }>(`/repos/${repo.parent.full_name}/compare/${encodeURIComponent(repo.parent.default_branch)}...${encodeURIComponent(`${username}:${repo.default_branch}`)}`).then((comparison) => comparison.ahead_by)
           : Promise.resolve(null),
       ]);
-      if (langsResult.status !== "fulfilled" || historyResult.status !== "fulfilled") throw langsResult.status === "rejected" ? langsResult.reason : historyResult.reason;
+      if (langsResult.status === "rejected") throw langsResult.reason;
+      if (historyResult.status === "rejected") throw historyResult.reason;
       const langs = langsResult.value;
       const history = historyResult.value;
       const forkAheadBy = forkResult.status === "fulfilled" ? forkResult.value : null;

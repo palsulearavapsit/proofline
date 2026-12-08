@@ -15,15 +15,11 @@ export interface GroupStat {
 export const MIN_GROUP = 5;
 const Z_95 = 1.96;
 
-export function impactRatios(records: { group: string; selected: boolean }[], threshold = 0.8): GroupStat[] {
-  const m = new Map<string, { n: number; s: number }>();
-  for (const r of records) {
-    const g = m.get(r.group) ?? { n: 0, s: 0 };
-    g.n++;
-    if (r.selected) g.s++;
-    m.set(r.group, g);
-  }
-  const stats = [...m].map(([group, { n, s }]) => ({ group, n, selected: s, rate: n ? s / n : 0 }));
+export function impactRatiosFromCounts(
+  groups: { group: string; n: number; selected: number }[],
+  threshold = 0.8,
+): GroupStat[] {
+  const stats = groups.map(({ group, n, selected }) => ({ group, n, selected, rate: n ? selected / n : 0 }));
   // Reference = highest-rate group with enough people to be meaningful.
   const ref = stats.filter((s) => s.n >= MIN_GROUP).sort((a, b) => b.rate - a.rate)[0];
   return stats
@@ -40,4 +36,18 @@ export function impactRatios(records: { group: string; selected: boolean }[], th
       return { ...s, impactRatio: Math.round(impactRatio * 100) / 100, significant, lowSample, flagged: below && significant, watch: below && !significant };
     })
     .sort((a, b) => a.impactRatio - b.impactRatio);
+}
+
+export function impactRatios(records: { group: string; selected: boolean }[], threshold = 0.8): GroupStat[] {
+  const m = new Map<string, { n: number; s: number }>();
+  for (const r of records) {
+    const g = m.get(r.group) ?? { n: 0, s: 0 };
+    g.n++;
+    if (r.selected) g.s++;
+    m.set(r.group, g);
+  }
+  return impactRatiosFromCounts(
+    [...m].map(([group, { n, s }]) => ({ group, n, selected: s })),
+    threshold,
+  );
 }

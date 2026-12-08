@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { SessionUser } from "@/lib/auth";
 import { logout } from "@/app/actions/auth";
 import { NavLinks, type NavGroup } from "./nav-links";
+import { RoleCopilotDrawer } from "./RoleCopilotDrawer";
 
 const NAV: Record<string, NavGroup[]> = {
   student: [
@@ -58,6 +59,7 @@ export function Shell({ user, children }: { user: SessionUser; children: React.R
       <main className="min-w-0 flex-1 px-5 py-8 md:px-10 lg:px-12">
         <div className="mx-auto max-w-[84rem]">{children}</div>
       </main>
+      <RoleCopilotDrawer role={user.role} />
     </div>
   );
 }

@@ -38,8 +38,10 @@ ${code}
     runtime.setMemoryLimit(32 * 1024 * 1024);
     const result = context.evalCode(harness);
     if (result.error) {
+      runtime.removeInterruptHandler();
+      const errMsg = context.getString(result.error) || "Code threw an exception";
       result.error.dispose();
-      throw new Error("Code threw an exception");
+      throw new Error(errMsg);
     }
     const passed = context.dump(result.value);
     result.value.dispose();

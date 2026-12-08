@@ -157,8 +157,8 @@ export async function fairnessGroups(
     ? "(a.shortlisted_at is not null or a.stage in ('proposed_shortlist','interview','offered','accepted'))"
     : "(a.stage in ('offered','accepted'))";
   return rows<{ group: string; n: number; selected: number }>(tx,
-    `select s.${dimension}::text group, count(*)::int n,
-      count(*) filter (where ${selected})::int selected
+    `select s.${dimension}::text as "group", count(*)::int as n,
+      count(*) filter (where ${selected})::int as selected
      from applications a
      join students s on s.id=a.student_id
      join drives d on d.id=a.drive_id

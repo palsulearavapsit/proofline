@@ -35,7 +35,7 @@ const HIDDEN_DATA: Record<string, string[]> = {
 const g = globalThis as unknown as { __piqSqlGraderDb?: Promise<PGlite>; __piqSqlGraderQueue?: Promise<void> };
 
 function sqlGraderDb(): Promise<PGlite> {
-  if (!g.__piqSqlGraderDb) g.__piqSqlGraderDb = new PGlite();
+  if (!g.__piqSqlGraderDb) g.__piqSqlGraderDb = PGlite.create();
   return g.__piqSqlGraderDb;
 }
 
@@ -72,10 +72,13 @@ export async function gradeSqlSolution(problemId: string, query: string): Promis
       await db.exec(problem.schemaSql);
       await db.exec(data);
       await db.exec("SET statement_timeout = '1500ms'; BEGIN TRANSACTION READ ONLY");
-      const expected = await db.query<Record<string, unknown>>(EXPECTED[problemId]);
-      const actual = await db.query<Record<string, unknown>>(query.trim().replace(/;\s*$/, ""));
-      if (stableRows(actual.rows) === stableRows(expected.rows)) passed++;
-      await db.exec("ROLLBACK;");
+      try {
+        const expected = await db.query<Record<string, unknown>>(EXPECTED[problemId]);
+        const actual = await db.query<Record<string, unknown>>(query.trim().replace(/;\s*$/, ""));
+        if (stableRows(actual.rows) === stableRows(expected.rows)) passed++;
+      } finally {
+        await db.exec("ROLLBACK;").catch(() => {});
+      }
     }
     return { passed, total: datasets.length };
   } catch {

@@ -1,6 +1,6 @@
 import { requireRole } from "@/lib/auth";
 import { withTenant } from "@/lib/db";
-import { impactRatios, MIN_GROUP, type GroupStat } from "@/lib/engine/fairness";
+import { impactRatiosFromCounts, MIN_GROUP, type GroupStat } from "@/lib/engine/fairness";
 import { fairnessGroups } from "@/lib/services/metrics";
 import { Card, PageHeader, Pill } from "@/components/ui";
 
@@ -35,18 +35,21 @@ function Table({ stats }: { stats: GroupStat[] }) {
 
 export default async function Fairness() {
   const u = await requireRole("officer", "dept_head");
-  const sections = await withTenant(u.tenant_id, async (tx) => [
+  const sections = [
     { title: "Shortlisting (completed drives)", pending: false, key: "shortlisted" as const },
     { title: "Offers (completed drives)", pending: false, key: "offered" as const },
     { title: "Proposed shortlist awaiting approval", pending: true, key: "shortlisted" as const },
-  ]);
-  const all = await withTenant(u.tenant_id, (tx) => Promise.all(
-    sections.flatMap((s) => DIMS.map(([k]) =>
-      fairnessGroups(tx, k, s.key, s.pending).then((records) => ({
-        title: s.title, dim: k, stats: impactRatios(records),
-      })),
-    )),
-  ));
+  ];
+  const all = await withTenant(u.tenant_id, async (tx) => {
+    const out: { title: string; dim: (typeof DIMS)[number][0]; stats: GroupStat[] }[] = [];
+    for (const s of sections) {
+      for (const [k] of DIMS) {
+        const records = await fairnessGroups(tx, k, s.key, s.pending);
+        out.push({ title: s.title, dim: k, stats: impactRatiosFromCounts(records) });
+      }
+    }
+    return out;
+  });
   const flattened = all.flatMap((s) => s.stats.map((g) => ({ ...g, where: s.title, dim: s.dim })));
   const flags = flattened.filter((g) => g.flagged).map((g) => `${g.where}: ${g.dim} ${g.group} (impact ratio ${g.impactRatio.toFixed(2)}, ${g.selected}/${g.n} selected)`);
   const watching = flattened.filter((g) => g.watch).length;
