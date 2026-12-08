@@ -1,9 +1,9 @@
 import { requireRole } from "@/lib/auth";
-import { rows, withTenant } from "@/lib/db";
+import { withTenant } from "@/lib/db";
 import { impactRatios, MIN_GROUP, type GroupStat } from "@/lib/engine/fairness";
+import { fairnessGroups } from "@/lib/services/metrics";
 import { Card, PageHeader, Pill } from "@/components/ui";
 
-interface AppRow { gender: string; category: string; branch: string; shortlisted: boolean; offered: boolean; drive: string; pending: boolean }
 const DIMS = [["gender", "Gender"], ["category", "Category"], ["branch", "Branch"]] as const;
 
 function Table({ stats }: { stats: GroupStat[] }) {
@@ -35,20 +35,21 @@ function Table({ stats }: { stats: GroupStat[] }) {
 
 export default async function Fairness() {
   const u = await requireRole("officer", "dept_head");
-  const apps = await withTenant(u.tenant_id, (tx) => rows<AppRow>(tx,
-    `select s.gender, s.category, s.branch, d.title || ' · ' || c.name drive, d.status = 'shortlisting' pending,
-       (a.shortlisted_at is not null or a.stage in ('proposed_shortlist','interview','offered','accepted')) shortlisted, a.stage in ('offered','accepted') offered
-     from applications a join students s on s.id=a.student_id join drives d on d.id=a.drive_id join companies c on c.id=d.company_id`));
-  const done = apps.filter((a) => !a.pending);
-  const pending = apps.filter((a) => a.pending);
-  const sections = [
-    { title: "Shortlisting (completed drives)", data: done, key: "shortlisted" as const },
-    { title: "Offers (completed drives)", data: done, key: "offered" as const },
-    ...(pending.length ? [{ title: `Proposed shortlist awaiting approval: ${pending[0].drive}`, data: pending, key: "shortlisted" as const }] : []),
-  ];
-  const all = sections.flatMap((s) => DIMS.flatMap(([k]) => impactRatios(s.data.map((a) => ({ group: a[k], selected: a[s.key] }))).map((g) => ({ ...g, where: s.title, dim: k }))));
-  const flags = all.filter((g) => g.flagged).map((g) => `${g.where}: ${g.dim} ${g.group} (impact ratio ${g.impactRatio.toFixed(2)}, ${g.selected}/${g.n} selected)`);
-  const watching = all.filter((g) => g.watch).length;
+  const sections = await withTenant(u.tenant_id, async (tx) => [
+    { title: "Shortlisting (completed drives)", pending: false, key: "shortlisted" as const },
+    { title: "Offers (completed drives)", pending: false, key: "offered" as const },
+    { title: "Proposed shortlist awaiting approval", pending: true, key: "shortlisted" as const },
+  ]);
+  const all = await withTenant(u.tenant_id, (tx) => Promise.all(
+    sections.flatMap((s) => DIMS.map(([k]) =>
+      fairnessGroups(tx, k, s.key, s.pending).then((records) => ({
+        title: s.title, dim: k, stats: impactRatios(records),
+      })),
+    )),
+  ));
+  const flattened = all.flatMap((s) => s.stats.map((g) => ({ ...g, where: s.title, dim: s.dim })));
+  const flags = flattened.filter((g) => g.flagged).map((g) => `${g.where}: ${g.dim} ${g.group} (impact ratio ${g.impactRatio.toFixed(2)}, ${g.selected}/${g.n} selected)`);
+  const watching = flattened.filter((g) => g.watch).length;
 
   return (
     <>
@@ -63,10 +64,10 @@ export default async function Fairness() {
       ) : <p className="mb-5 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-verified">No group falls below the four-fifths threshold.</p>}
       {sections.map((s) => (
         <section key={s.title} className="mb-6">
-          <h2 className="mb-2 font-display text-xl font-bold">{s.title} <span className="font-mono text-sm font-normal text-ink-2">{s.data.length} applications</span></h2>
+          <h2 className="mb-2 font-display text-xl font-bold">{s.title}</h2>
           <div className="grid gap-4 lg:grid-cols-2 2xl:grid-cols-3">
             {DIMS.map(([k, label]) => (
-              <Card key={k} eyebrow={label}><Table stats={impactRatios(s.data.map((a) => ({ group: a[k], selected: a[s.key] })))} /></Card>
+              <Card key={k} eyebrow={label}><Table stats={all.find((item) => item.title === s.title && item.dim === k)?.stats ?? []} /></Card>
             ))}
           </div>
         </section>

@@ -32,6 +32,13 @@ const HIDDEN_DATA: Record<string, string[]> = {
   ],
 };
 
+const g = globalThis as unknown as { __piqSqlGraderDb?: Promise<PGlite>; __piqSqlGraderQueue?: Promise<void> };
+
+function sqlGraderDb(): Promise<PGlite> {
+  if (!g.__piqSqlGraderDb) g.__piqSqlGraderDb = new PGlite();
+  return g.__piqSqlGraderDb;
+}
+
 function stableRows(rows: Record<string, unknown>[]): string {
   const normalized = rows.map((row) => JSON.stringify(
     Object.fromEntries(Object.entries(row).sort(([a], [b]) => a.localeCompare(b))),
@@ -53,21 +60,27 @@ export async function gradeSqlSolution(problemId: string, query: string): Promis
     return { passed: 0, total: datasets.length, error: "Only a single read-only SELECT or WITH query is allowed (maximum 5,000 characters)." };
   }
 
+  const previous = g.__piqSqlGraderQueue ?? Promise.resolve();
+  let release!: () => void;
+  g.__piqSqlGraderQueue = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
   let passed = 0;
-  for (const data of datasets) {
-    const db = new PGlite();
-    try {
+  const db = await sqlGraderDb();
+  try {
+    for (const data of datasets) {
+      await db.exec("drop schema public cascade; create schema public;");
       await db.exec(problem.schemaSql);
       await db.exec(data);
       await db.exec("SET statement_timeout = '1500ms'; BEGIN TRANSACTION READ ONLY");
       const expected = await db.query<Record<string, unknown>>(EXPECTED[problemId]);
       const actual = await db.query<Record<string, unknown>>(query.trim().replace(/;\s*$/, ""));
       if (stableRows(actual.rows) === stableRows(expected.rows)) passed++;
-    } catch {
-      return { passed, total: datasets.length, error: "Query failed on a hidden evaluation dataset. Check its syntax, joins and result columns." };
-    } finally {
-      await db.close();
+      await db.exec("ROLLBACK;");
     }
+    return { passed, total: datasets.length };
+  } catch {
+    return { passed, total: datasets.length, error: "Query failed on a hidden evaluation dataset. Check its syntax, joins and result columns." };
+  } finally {
+    release();
   }
-  return { passed, total: datasets.length };
 }

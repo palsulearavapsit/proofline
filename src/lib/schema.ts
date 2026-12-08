@@ -4,7 +4,7 @@ export const TENANT_TABLES = [
   "students", "consents", "evidence", "student_skills", "companies", "job_descriptions", "drives",
   "drive_events", "rule_sets", "eligibility_decisions", "appeals", "applications", "agent_actions", "repo_defense_runs",
   "audit_log", "questions", "interview_questions", "mock_attempts", "learning_paths", "mail_templates",
-  "mail_outbox", "interventions", "risk_flags", "recruiter_access", "data_requests",
+  "mail_outbox", "interventions", "risk_flags", "recruiter_access", "data_requests", "profile_cache",
 ] as const;
 
 export const SCHEMA = `
@@ -169,6 +169,15 @@ create table if not exists recruiter_access (
 create table if not exists data_requests (
   id serial primary key, tenant_id text not null, student_id text not null, kind text not null, status text not null default 'open',
   created_at timestamptz not null default now()
+);
+
+create table if not exists profile_cache (
+  tenant_id text not null,
+  student_id text not null references students(id) on delete cascade,
+  payload jsonb not null,
+  expires_at timestamptz not null,
+  updated_at timestamptz not null default now(),
+  primary key (tenant_id, student_id)
 );
 
 -- Audit log is append-only: updates and deletes are rejected by the database itself.

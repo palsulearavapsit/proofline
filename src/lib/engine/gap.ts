@@ -1,6 +1,8 @@
 import { ROLE_BY_ID, skillName } from "../taxonomy";
 import type { SkillState } from "./skills";
 
+const roleGapCache = new Map<string, { roleId: string; states: Record<string, SkillState>; result: ReturnType<typeof roleGap> }>();
+
 export const STATE_CREDIT: Record<SkillState, number> = { verified: 1, evidence_linked: 0.5, observed: 0.25, claimed: 0, expired: 0 };
 
 export interface GapItem {
@@ -22,6 +24,19 @@ export function roleGap(roleId: string, states: Record<string, SkillState>): { r
   const got = items.reduce((a, i) => a + i.weight * i.credit, 0);
   const gaps = items.filter((i) => i.credit < 1).sort((a, b) => b.weight * (1 - b.credit) - a.weight * (1 - a.credit));
   return { readiness: Math.round((got / total) * 100), items, gaps };
+}
+
+export function roleGapCached(tenantId: string, studentId: string, roleId: string, states: Record<string, SkillState>) {
+  const key = `${tenantId}:${studentId}`;
+  const cached = roleGapCache.get(key);
+  if (cached?.roleId === roleId && JSON.stringify(cached.states) === JSON.stringify(states)) return cached.result;
+  const result = roleGap(roleId, states);
+  roleGapCache.set(key, { roleId, states, result });
+  return result;
+}
+
+export function invalidateRoleGapCache(tenantId: string, studentId: string): void {
+  roleGapCache.delete(`${tenantId}:${studentId}`);
 }
 
 export function companyFit(jdSkills: string[], states: Record<string, SkillState>): { fit: number; have: string[]; missing: string[] } {

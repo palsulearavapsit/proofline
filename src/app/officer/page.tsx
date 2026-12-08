@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { requireRole } from "@/lib/auth";
 import { one, rows, withTenant } from "@/lib/db";
-import { HEAT_SKILLS, cohort, heatmap, metrics } from "@/lib/services/metrics";
+import { HEAT_SKILLS, cohort, heatmapSql, metrics } from "@/lib/services/metrics";
 import { skillName } from "@/lib/taxonomy";
 import { Card, Field, Flash, PageHeader, Pill, Stat, fmtDate, fmtDateTime } from "@/components/ui";
 import { marketTrends } from "@/lib/engine/gap";
@@ -44,7 +44,7 @@ export default async function OfficerHome({ searchParams }: { searchParams: Prom
   const demand = marketTrends(d.marketJobs);
   const heatSkills = [...new Set([...HEAT_SKILLS, ...demand.map((trend) => trend.skill)])];
   const risingSkills = new Set(demand.filter((trend) => trend.rising).map((trend) => trend.skill));
-  const hm = heatmap(d.c, heatSkills);
+  const hm = await withTenant(u.tenant_id, (tx) => heatmapSql(tx, scope, heatSkills));
   const todo = [
     { n: Number(d.pending?.n ?? 0), label: "agent proposals", note: `${d.pending?.c ?? 0} affect candidacy`, href: "/officer/agents" },
     { n: Number(d.risk?.n ?? 0), label: "early-support flags", note: "need a human check", href: "/officer/students" },

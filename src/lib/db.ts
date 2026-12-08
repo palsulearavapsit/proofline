@@ -88,6 +88,14 @@ async function ensureDefenseSchema(tx: Tx): Promise<void> {
   end $$`);
   await tx.query("alter table drives add column if not exists student_capacity int");
   await tx.query("alter table drives add column if not exists round_structure jsonb not null default '[]'::jsonb");
+  await tx.query("create index if not exists evidence_tenant_student_idx on evidence(tenant_id, student_id)");
+  await tx.query("create index if not exists student_skills_tenant_student_idx on student_skills(tenant_id, student_id)");
+  await tx.query("create index if not exists student_skills_tenant_state_idx on student_skills(tenant_id, state)");
+  await tx.query("create index if not exists applications_tenant_student_idx on applications(tenant_id, student_id)");
+  await tx.query("create index if not exists applications_tenant_drive_idx on applications(tenant_id, drive_id)");
+  await tx.query("create index if not exists mock_attempts_tenant_student_idx on mock_attempts(tenant_id, student_id)");
+  await tx.query("create index if not exists learning_paths_tenant_student_idx on learning_paths(tenant_id, student_id)");
+  await tx.query("create index if not exists profile_cache_tenant_student_idx on profile_cache(tenant_id, student_id)");
 }
 
 async function initializePostgres(pool: Pool): Promise<void> {

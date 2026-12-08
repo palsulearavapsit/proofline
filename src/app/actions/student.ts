@@ -14,7 +14,7 @@ import { createDefenseChallenge, defenseTransition } from "@/lib/engine/defense"
 import { evaluate } from "@/lib/engine/eligibility";
 import { runTests } from "@/lib/sandbox";
 import { ingestGithub, ingestLeetcode, type NewEvidence } from "@/lib/services/ingest";
-import { consentOf, getStudent, isMinor, recompute, skillStates } from "@/lib/services/profile";
+import { consentOf, getStudent, invalidateProfileCache, isMinor, recompute, skillStates } from "@/lib/services/profile";
 import { snapshotFor } from "@/lib/services/drives";
 import { ROLE_BY_ID, SKILL_BY_ID } from "@/lib/taxonomy";
 
@@ -251,6 +251,40 @@ export async function linkLeetcode(form: FormData) {
   back("/student/profile", `Synced LeetCode: ${String(ev!.details.solved)} problems solved.`);
 }
 
+export async function syncAccounts(form: FormData) {
+  const { sid, tid, actor } = await me();
+  const github = String(form.get("github") ?? "").trim();
+  const leetcode = String(form.get("leetcode") ?? "").trim();
+  const blocked = await withTenant(tid, (tx) => Promise.all([
+    github ? guardIngest(tx, sid, "github_ingest") : Promise.resolve(null),
+    leetcode ? guardIngest(tx, sid, "leetcode_ingest") : Promise.resolve(null),
+  ]));
+  if (blocked.some(Boolean)) back("/student/profile", `!${blocked.find(Boolean)}`);
+  const student = await withTenant(tid, (tx) => getStudent(tx, sid));
+  if (!student) return back("/student/profile", "!Your student record could not be found.");
+  const [ghResult, lcResult] = await Promise.allSettled([
+    github ? ingestGithub(github, student.email) : Promise.resolve(null),
+    leetcode ? ingestLeetcode(leetcode) : Promise.resolve(null),
+  ]);
+  await withTenant(tid, async (tx) => {
+    if (ghResult.status === "fulfilled" && ghResult.value) {
+      await tx.query("update students set github=$2 where id=$1", [sid, github]);
+      await tx.query("delete from evidence where student_id=$1 and source='GitHub'", [sid]);
+      for (const evidence of ghResult.value) await insertEvidence(tx, tid, sid, evidence);
+      await audit(tx, tid, "ingestion-agent", "evidence.ingested", "student", sid, { source: "GitHub", username: github, repos: ghResult.value.length, by: actor });
+    }
+    if (lcResult.status === "fulfilled" && lcResult.value) {
+      await tx.query("update students set leetcode=$2 where id=$1", [sid, leetcode]);
+      await tx.query("delete from evidence where student_id=$1 and type='leetcode'", [sid]);
+      await insertEvidence(tx, tid, sid, lcResult.value);
+      await audit(tx, tid, "ingestion-agent", "evidence.ingested", "student", sid, { source: "LeetCode", username: leetcode, by: actor });
+    }
+    if (ghResult.status === "fulfilled" || lcResult.status === "fulfilled") await recompute(tx, tid, sid, "profiling-agent");
+  });
+  const failures = [ghResult, lcResult].filter((result) => result.status === "rejected").length;
+  back("/student/profile", failures ? "Source sync completed with one or more failures; existing and seeded evidence was preserved." : "Synced GitHub and LeetCode accounts.");
+}
+
 export async function setConsent(form: FormData) {
   const { sid, tid, actor } = await me();
   const purpose = String(form.get("purpose"));
@@ -258,6 +292,8 @@ export async function setConsent(form: FormData) {
   if (!["github_ingest", "leetcode_ingest", "recruiter_visibility", "analytics"].includes(purpose)) back("/student/privacy", "!Unknown purpose");
   let deleted = 0;
   await withTenant(tid, async (tx) => {
+    invalidateProfileCache(tid, sid);
+    await tx.query("delete from profile_cache where tenant_id=$1 and student_id=$2", [tid, sid]);
     await tx.query("insert into consents (tenant_id, student_id, purpose, granted, changed_at) values ($1,$2,$3,$4,now()) on conflict (student_id, purpose) do update set granted=$4, changed_at=now()", [tid, sid, purpose, granted]);
     if (!granted && (purpose === "github_ingest" || purpose === "leetcode_ingest")) {
       // Purpose limitation: withdrawing consent deletes the data collected under it.
